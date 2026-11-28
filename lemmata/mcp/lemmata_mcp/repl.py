@@ -60,6 +60,7 @@ class Repl:
         self.commands = 0
         self.lock = threading.Lock()
         self._env: dict[str, str] | None = None
+        self.pinned = False
 
     def _lean_env(self) -> dict[str, str]:
         """LEAN_PATH / LEAN_SYSROOT as `lake env` sets them (computed once, unsandboxed)."""
@@ -134,7 +135,11 @@ class Repl:
         return response
 
     def _ensure(self) -> None:
-        if self.proc is None or self.proc.poll() is not None or self.commands > RESTART_AFTER:
+        # A pinned REPL (a multi-stage registration chaining env ids) is not recycled for its
+        # command count; it still restarts if the process died.
+        # ponytail: memory grows for one registration's commands; unpin per stage if it bites
+        recycle = self.commands > RESTART_AFTER and not self.pinned
+        if self.proc is None or self.proc.poll() is not None or recycle:
             self._kill()
             self._start()
 
@@ -153,6 +158,12 @@ class Repl:
             self._ensure()
             request["env"] = self.base_env if env is None else env
             return self._send(request, timeout)
+
+    def fresh(self) -> None:
+        """Restart now if the next restart is near (before env ids must survive a while)."""
+        with self.lock:
+            if self.commands > RESTART_AFTER // 2:
+                self._kill()
 
     def tactic(self, tactic: str, proof_state: int, timeout: float) -> dict[str, Any]:
         """Run a tactic on a proof state from an earlier `command` (never restarts)."""

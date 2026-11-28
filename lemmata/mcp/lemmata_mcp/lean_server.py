@@ -6,16 +6,25 @@ pool). Nothing here issues a verdict; PROVED goes through the verdict server's c
 from __future__ import annotations
 
 import itertools
+import json
 import re
 import secrets
+import sqlite3
 import time
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from . import board, verdict_server
+from . import board, cert_artifact, goal_proof, verdict_server
 from .cas import Sage, goal_equations, ideal_cofactors
-from .common import _COMMENTS, _STRINGS, STANDARD_AXIOMS, WORK_PROJECT, scan_certificate
+from .common import (
+    _COMMENTS,
+    _STRINGS,
+    STANDARD_AXIOMS,
+    WORK_PROJECT,
+    scan_certificate,
+    sha256,
+)
 from .repl import HEADER, IMPORTS, Kimina, Repl, ReplTimeout
 
 repl = Repl()
@@ -151,21 +160,23 @@ def _lemmas_prefix(use_lemmas: list[int]) -> str | None:
 def _with_preamble(
     code: str, use_lemmas: list[int] | None, prefix: str | None = None
 ) -> tuple[str, int]:
-    """`code` after the sources of `use_lemmas`, and the line offset of `code` in the result.
+    """`code` after the sources of `use_lemmas` and everything they were checked against
+    (board.lemma_chain order), and the line offset of `code` in the result.
 
     With a challenge prefix (given, or that of the lemmas' frozen challenge) the prefix is
     emitted once, then the lemma sources and `code`, each without a pasted copy of it: two
     sources that both start with the prefix would otherwise redefine `Claim`.
     """
-    if prefix is None and use_lemmas:
-        prefix = _lemmas_prefix(use_lemmas)
+    chain = board.lemma_chain(use_lemmas) if use_lemmas else []
+    if prefix is None and chain:
+        prefix = _lemmas_prefix(chain)
     if prefix is None:
-        if not use_lemmas:
+        if not chain:
             return code, 0
-        preamble = board.lemma_sources(use_lemmas) + "\n\n"
+        preamble = board.lemma_sources(chain) + "\n\n"
         return preamble + code, preamble.count("\n")
     head, rest = board.split_prefix(code, prefix)
-    lemmas = board.lemma_sources(use_lemmas or [], prefix)
+    lemmas = board.lemma_sources(chain, prefix)
     preamble = prefix + "\n" + (lemmas + "\n\n" if lemmas else "")
     return preamble + rest, preamble.count("\n") - head.count("\n")
 
@@ -201,12 +212,15 @@ def _check(
     timeout: float,
     all_tactics: bool = False,
     prefix: str | None = None,
+    env: int | None = None,
 ) -> dict[str, Any]:
+    """Elaborate `code` after the preamble, or (with `env`, from an earlier result's `_env`)
+    on top of that environment with no preamble."""
     _guard(code)
-    full, offset = _with_preamble(code, use_lemmas, prefix)
+    full, offset = (code, 0) if env is not None else _with_preamble(code, use_lemmas, prefix)
     started = time.monotonic()
     try:
-        response = repl.command(full, timeout, all_tactics=all_tactics)
+        response = repl.command(full, timeout, all_tactics=all_tactics, env=env)
     except ReplTimeout as e:
         return {"ok": False, "timeout": True, "error": str(e)}
     if "message" in response and "env" not in response:
@@ -312,6 +326,114 @@ def _tactic_candidates(tactics: list[str] | None, goal: str) -> list[tuple[str, 
 # --- tools ------------------------------------------------------------------------------
 
 
+UNKNOWN_NAME = re.compile(r"[Uu]nknown (?:identifier|constant) [`'«]([^`'»\s]+)[`'»]")
+DEPRECATED = re.compile(r"`([^`]+)` has been deprecated(?:[^`\n]*?[Uu]se `([^`]+)`)?")
+LOOKUP_NAME = re.compile(r"[A-Za-z_][\w'!?]*(?:\.[A-Za-z_\d][\w'!?]*)*")
+LOOKUP_MAX = 32
+
+
+def _signatures(names: list[str]) -> list[dict[str, Any]]:
+    from .library_server import lookup_index
+
+    out = []
+    for name in names:
+        hit = lookup_index(name)
+        if hit is not None:
+            out.append({k: hit[k] for k in ("name", "type", "import")})
+    return out
+
+
+def name_hints(result: dict[str, Any]) -> None:
+    """Add local name help to a `_check` result in place: for unknown identifiers/constants
+    up to three real nearby names with signatures (local declaration index only), and
+    deprecation warnings folded into one entry per old/new pair with their positions. Errors,
+    other warnings, `ok` and tactics are untouched; without an index nothing is added."""
+    from .library_server import similar_names
+
+    unknown: dict[str, list[list[int]]] = {}
+    for error in result.get("errors", []):
+        if match := UNKNOWN_NAME.search(error["text"]):
+            unknown.setdefault(match.group(1), []).append([error["line"], error["col"]])
+    hints = []
+    for name, positions in unknown.items():
+        try:
+            suggestions = _signatures(similar_names(name, 3))
+        except Exception:  # a broken or missing index never hides the diagnostic
+            suggestions = []
+        if suggestions:
+            hints.append({"name": name, "positions": positions, "suggestions": suggestions})
+    if hints:
+        result["name_hints"] = hints
+    deprecated: dict[tuple[str, str | None], list[list[int]]] = {}
+    kept = []
+    for warning in result.get("warnings", []):
+        if match := DEPRECATED.search(warning["text"]):
+            key = (match.group(1), match.group(2))
+            deprecated.setdefault(key, []).append([warning["line"], warning["col"]])
+        else:
+            kept.append(warning)
+    if deprecated:
+        result["warnings"] = kept
+        result["deprecations"] = [
+            {"old": old, "new": new, "count": len(positions), "positions": positions}
+            for (old, new), positions in deprecated.items()
+        ]
+
+
+@server.tool()
+def lookup(names: list[str], use_lemmas: list[int] | None = None) -> list[dict[str, Any]]:
+    """Batch `#check` of up to 32 qualified names in one warm-REPL command (after the
+    sources of `use_lemmas`, if given): [{name, found, type?, error?, suggestions?}] in
+    input order. A missing name gets up to three real nearby names from the local index as
+    `suggestions` (those are not checked; only `found` names elaborated)."""
+    if not 1 <= len(names) <= LOOKUP_MAX:
+        raise ValueError(f"give 1..{LOOKUP_MAX} names")
+    out: list[dict[str, Any]] = [{"name": n, "found": False} for n in names]
+    valid = [i for i, n in enumerate(names) if isinstance(n, str) and LOOKUP_NAME.fullmatch(n)]
+    for i, entry in enumerate(out):
+        if i not in valid:
+            entry["error"] = "not a qualified Lean identifier"
+    if valid:
+        code = "\n".join(f"#check @{names[i]}" for i in valid)
+        full, offset = _with_preamble(code, use_lemmas)
+        try:
+            response = repl.command(full, 60)
+        except ReplTimeout as e:
+            for i in valid:
+                out[i]["error"] = str(e)
+            return out
+        for message in response.get("messages", []):
+            line = message["pos"]["line"] - offset
+            if not 1 <= line <= len(valid):
+                continue  # a message from the use_lemmas preamble
+            entry = out[valid[line - 1]]
+            if message["severity"] == "error":
+                entry.setdefault("error", message["data"][:500])
+            elif message["severity"] == "info" and "type" not in entry:
+                entry["type"] = " ".join(message["data"].split())
+        for i in valid:
+            entry = out[i]
+            entry["found"] = "type" in entry and "error" not in entry
+            if entry["found"]:
+                continue
+            entry.pop("type", None)
+            if "error" not in entry and "message" in response:
+                entry["error"] = str(response["message"])[:500]
+            try:
+                suggestions = _signatures(_similar(names[i]))
+            except Exception:
+                suggestions = []
+            if suggestions:
+                entry["suggestions"] = suggestions
+    return out
+
+
+def _similar(name: str) -> list[str]:
+    from .library_server import similar_names
+
+    return similar_names(name, 3)
+
+
 @server.tool()
 def check(
     code: str,
@@ -331,6 +453,7 @@ def check(
     Keep `decide +kernel` table chunks (compute.certificate_table) under 120 s each.
     """
     result = _check(code, use_lemmas, timeout_s, all_tactics=show_tactics)
+    name_hints(result)
     if show_tactics and "_tactics" in result:
         result["tactics"] = [
             {
@@ -554,31 +677,397 @@ def _decl_types(result: dict[str, Any]) -> dict[str, str]:
     return types
 
 
+def _reject(reason: str, **extra: Any) -> dict[str, Any]:
+    return {"registered": False, "reason": reason, **extra}
+
+
+def prepare_checked(
+    code: str,
+    problem: str,
+    use_lemmas: list[int] | None,
+    timeout: float,
+    prefix: str | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Checked-source preparation for anything that becomes a proved lemma (register_lemma,
+    register_certificate): the certificate text rules on `code` and on every source in its
+    dependency closure (all proved lemmas of `problem`), a full `_check` after the frozen
+    prefix, a type for every declaration and standard axiom reports. Returns (prepared,
+    None) or (None, rejection); prepared["dep_hashes"] snapshots the dependency sources for
+    `revalidate` inside the final write transaction."""
+    if reason := scan_certificate(code):
+        return None, {"reason": reason, "stage": "scan"}
+    deps = list(dict.fromkeys(use_lemmas or []))
+    try:
+        chain = board.lemma_chain(deps)
+    except ValueError as e:
+        return None, {"reason": str(e), "stage": "dependencies"}
+    hashes = {}
+    for dep in chain:
+        row = board.lemma_row(dep)
+        stage = {"stage": "dependencies"}
+        if row["problem"] != problem:
+            return None, {"reason": f"dependency {dep} is not a lemma of {problem}", **stage}
+        if row["status"] != "proved" or not row["lean_source"]:
+            return None, {"reason": f"dependency {dep} is not proved", **stage}
+        if reason := scan_certificate(row["lean_source"]):
+            return None, {"reason": f"dependency {dep}: {reason}", **stage}
+        hashes[dep] = sha256(row["lean_source"])
+    if prefix is None:
+        try:  # lemmas registered without the pasted prefix still elaborate
+            prefix = _challenge_prefix(problem)
+        except ValueError:  # not a frozen challenge (smoke tests)
+            prefix = None
+    result = _check(code, deps, timeout, prefix=prefix)
+    if not result["ok"]:
+        return None, {"reason": "does not fully check", "stage": "check", "check": _public(result)}
+    types = _decl_types(result)
+    if not result["axioms"] or set(types) != set(result["axioms"]):
+        reason = "every declaration needs a type and an axiom report"
+        return None, {"reason": reason, "stage": "check"}
+    return {"deps": deps, "dep_hashes": hashes, "types": types, "result": result}, None
+
+
+def revalidate(db: Any, prepared: dict[str, Any]) -> None:
+    """Inside the write transaction: the dependency sources are still the checked ones."""
+    for dep, digest in prepared["dep_hashes"].items():
+        row = board.lemma_row(dep, db)
+        if row["status"] != "proved" or sha256(row["lean_source"] or "") != digest:
+            raise ValueError(f"dependency {dep} changed during the check; retry")
+
+
 @server.tool()
-def register_lemma(lemma_id: int, code: str, use_lemmas: list[int] | None = None) -> dict[str, Any]:
-    """Check a finished lemma and mark whiteboard lemma `lemma_id` as proved.
+def register_lemma(
+    lemma_id: int | None = None,
+    code: str | None = None,
+    use_lemmas: list[int] | None = None,
+    problem: str | None = None,
+    name: str | None = None,
+    informal: str | None = None,
+    lean_statement: str | None = None,
+    owner: str | None = None,
+) -> dict[str, Any]:
+    """Check a finished lemma and record it as proved on the whiteboard, in one call.
+
+    New lemma: give `problem`, `name` (the Lean declaration in `code` that states it),
+    `informal` and `code`; the whiteboard row is created only if the check passes (no
+    `lemma_add` needed). Existing row: give `lemma_id` and `code` as before. Optional
+    `lean_statement` is checked against the named declaration's type.
 
     Requires `ok` from `check` (no errors, no sorry, standard axioms only) and the same text
     rules as a verdict certificate (no native_decide, hammer, LeanCert native trust, ...),
     since registered lemmas end up inside certificates. The source and each declaration's
     type become searchable through the library server and reusable by everyone via
-    `use_lemmas`.
+    `use_lemmas`. Re-registering the same source is a no-op returning the same id; a proved
+    lemma that others depend on keeps its source (register a new name instead).
     """
-    board.refuse_goal_lemma(lemma_id)
-    if reason := scan_certificate(code):
-        return {"registered": False, "reason": reason}
-    try:  # lemmas registered without the pasted prefix still elaborate
-        prefix = _challenge_prefix(board.lemma_row(lemma_id)["problem"])
-    except ValueError:  # not a frozen challenge
-        prefix = None
-    result = _check(code, use_lemmas, 300, prefix=prefix)
-    if not result["ok"]:
-        return {"registered": False, "reason": "does not fully check", "check": _public(result)}
-    types = _decl_types(result)
-    if use_lemmas:
-        board.update_lemma(lemma_id, deps=use_lemmas)
-    ref = board.record_proved_lemma(lemma_id, code, types)
-    return {"registered": True, "proof_ref": f"lean:{ref}", "declarations": types}
+    if not code:
+        return _reject("code is required")
+    if owner in board.SERVER_OWNERS:
+        return _reject(f"owner {owner!r} is reserved for the lean server")
+    if lean_statement is not None:
+        try:
+            _statement_guard(lean_statement)
+        except ValueError as e:
+            return _reject(str(e))
+    if lemma_id is not None:
+        try:
+            row = board.lemma_row(lemma_id)
+            board.refuse_goal_lemma(lemma_id)
+        except ValueError as e:
+            return _reject(str(e))
+        if problem is not None and problem != row["problem"]:
+            return _reject(f"lemma {lemma_id} belongs to {row['problem']}, not {problem}")
+        if name is not None and name != row["name"]:
+            return _reject(f"lemma {lemma_id} is named {row['name']!r}, not {name!r}")
+        problem = row["problem"]
+    elif not (problem and name and informal):
+        return _reject("a new lemma needs problem, name and informal (or pass lemma_id)")
+    else:
+        ids = [
+            r["id"]
+            for r in board.connect().execute(
+                "SELECT id FROM lemmas WHERE problem = ? AND name = ?", (problem, name)
+            )
+        ]
+        if len(ids) > 1:
+            return _reject(f"name {name!r} is ambiguous in {problem}", candidates=ids)
+    assert problem is not None
+    prepared, rejection = prepare_checked(code, problem, use_lemmas, 300)
+    if rejection or prepared is None:
+        return {"registered": False, **(rejection or {})}
+    types = prepared["types"]
+    if name is not None and lemma_id is None and name not in types:
+        return _reject(f"`{name}` is not declared in code", declarations=sorted(types))
+    if lean_statement is not None:
+        target = name if name in types else list(types)[-1]
+        response = repl.command(
+            f"example : ({lean_statement}) := @{target}", 60, env=prepared["result"]["_env"]
+        )
+        errors = [m for m in response.get("messages", []) if m["severity"] == "error"]
+        if errors or "env" not in response:
+            return _reject(f"`{target}` does not have type lean_statement")
+    deps = prepared["deps"]
+    db = board.connect()
+    created = False
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        revalidate(db, prepared)
+        if lemma_id is None:  # re-resolve: a concurrent request may have created it
+            rows = db.execute(
+                "SELECT id FROM lemmas WHERE problem = ? AND name = ?", (problem, name)
+            ).fetchall()
+            if len(rows) > 1:
+                raise ValueError(f"name {name!r} is ambiguous in {problem}")
+            lemma_id = rows[0]["id"] if rows else None
+        row = board.lemma_row(lemma_id, db) if lemma_id is not None else None
+        if row is not None:
+            if row["owner"] in board.SERVER_OWNERS:
+                raise ValueError(f"lemma {lemma_id} belongs to the goal tree")
+            if row["status"] == "refuted":
+                raise ValueError(f"lemma {lemma_id} is refuted")
+            if row["status"] == "proved":
+                same = (
+                    row["lean_source"] == code
+                    and row["deps"] == deps
+                    and lean_statement in (None, row["lean_statement"])
+                    and informal in (None, row["statement"])
+                )
+                if same:
+                    db.execute("ROLLBACK")
+                    return {
+                        "registered": True,
+                        "lemma_id": lemma_id,
+                        "proof_ref": row["proof_ref"],
+                        "declarations": types,
+                        "created": False,
+                    }
+                users = [
+                    r["id"]
+                    for r in db.execute("SELECT id, deps FROM lemmas WHERE problem = ?", (problem,))
+                    if lemma_id in json.loads(r["deps"])
+                ]
+                if users:
+                    raise ValueError(
+                        f"lemma {lemma_id} is proved and lemmas {users} depend on it; register"
+                        " the changed source under a new name"
+                    )
+        if row is None:
+            lemma_id = board.add_lemma(
+                problem, name or "", informal or "", lean_statement, deps, owner, db
+            )
+            created = True
+        else:
+            assert lemma_id is not None
+            fields: dict[str, Any] = {"deps": deps}
+            if informal is not None:
+                fields["statement"] = informal
+            if lean_statement is not None:
+                fields["lean_statement"] = lean_statement
+            if owner is not None:
+                fields["owner"] = owner
+            board.update_lemma(lemma_id, db, **fields)
+        ref = board.record_proved_lemma(lemma_id, code, types, db)
+        db.execute("COMMIT")
+    except (ValueError, sqlite3.IntegrityError) as e:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        return _reject(str(e))
+    finally:
+        db.close()
+    return {
+        "registered": True,
+        "lemma_id": lemma_id,
+        "proof_ref": f"lean:{ref}",
+        "declarations": types,
+        "created": created,
+    }
+
+
+def _stage_error(stage: str, index: int | None, result: dict[str, Any]) -> dict[str, Any]:
+    """A compact rejection: first errors only, packed literals redacted."""
+    texts = [m["text"] for m in result.get("errors", [])[:3]]
+    if result.get("timeout"):
+        texts.append("timed out")
+    if result.get("error"):
+        texts.append(str(result["error"]))
+    if result.get("sorries"):
+        texts.append("contains sorry")
+    if result.get("nonstandard_axioms"):
+        texts.append(f"nonstandard axioms {result['nonstandard_axioms']}")
+    out: dict[str, Any] = {
+        "registered": False,
+        "stage": stage,
+        "reason": cert_artifact.redact("; ".join(t[:300] for t in texts) or "does not check"),
+    }
+    if index is not None:
+        out["index"] = index
+    return out
+
+
+def _existing_registration(artifact: str) -> dict[str, Any] | None:
+    row = (
+        board.connect()
+        .execute("SELECT * FROM cert_registrations WHERE artifact = ?", (artifact,))
+        .fetchone()
+    )
+    if row is None:
+        return None
+    chunk_ids = json.loads(row["chunk_ids"])
+    for lemma_id in [row["header_id"], *chunk_ids, row["cover_id"]]:
+        if board.lemma_row(lemma_id)["status"] != "proved":
+            return None
+    return {
+        "registered": True,
+        "existing": True,
+        "header_id": row["header_id"],
+        "chunk_ids": chunk_ids,
+        "cover_id": row["cover_id"],
+        "artifact": artifact,
+    }
+
+
+@server.tool()
+def register_certificate(artifact: str, timeout_s: int = 120) -> dict[str, Any]:
+    """Register a compute.certificate_table artifact: the server rebuilds the Lean text from
+    the validated manifest (header, one `decide +kernel` theorem per chunk, `<name>_rowAt` and
+    `<name>_cover : ∀ k < rows, chk k (<name>_rowAt k) = true`), checks each stage and
+    records all of them as proved lemmas in one transaction, or none.
+
+    Returns {registered, header_id, chunk_ids, cover_id, rows, artifact} or {registered:
+    false, stage, index?, reason}; packed literals never appear. Use `cover_id` in
+    `use_lemmas`. The covering theorem is about the table rows only: connecting it to the
+    claim is a separate Lean proof. `timeout_s` bounds each stage (keep chunks under ~60 s).
+    """
+    try:
+        m = cert_artifact.load(artifact)
+    except cert_artifact.ArtifactError as e:
+        return e.result()
+    problem, checker = m.get("problem"), m.get("checker")
+    if not problem or not checker:
+        return {
+            "registered": False,
+            "stage": "manifest",
+            "reason": "the table was made without problem/checker/use_lemmas; regenerate it",
+        }
+    try:
+        prefix = _challenge_prefix(problem)
+    except ValueError as e:
+        return {"registered": False, "stage": "manifest", "reason": str(e)}
+    if existing := _existing_registration(artifact):
+        return {**existing, "rows": m["total_rows"]}
+    dep_ids = [d["id"] for d in m["dependencies"]]
+    try:
+        current = cert_artifact.checker_deps(problem, checker, dep_ids)
+    except ValueError as e:
+        return {"registered": False, "stage": "dependencies", "reason": str(e)}
+    if current != m["dependencies"]:
+        reason = "the checker's lemmas changed since the table was made; regenerate it"
+        return {"registered": False, "stage": "dependencies", "reason": reason}
+    name = m["name"]
+    header = cert_artifact._table_header(name, m["field_bits"])
+    chunks = [(c, cert_artifact.chunk_source(m, c)) for c in m["chunks"]]
+    cover = cert_artifact.cover_source(m)
+    for text in [header, *(t for _, t in chunks), cover]:
+        if reason := scan_certificate(text):
+            return {"registered": False, "stage": "scan", "reason": reason}
+    staged: list[dict[str, Any]] = []
+    repl.fresh()
+    repl.pinned = True  # env ids chain across the stages
+    try:
+        result = _check(header, dep_ids, timeout_s, prefix=prefix)
+        if not result["ok"]:
+            return _stage_error("header", None, result)
+        staged.append({"source": header, "types": _decl_types(result), "deps": dep_ids})
+        env = result["_env"]
+        for chunk, text in chunks:
+            result = _check(text, None, timeout_s, env=env)
+            if not result["ok"]:
+                return _stage_error("chunk", chunk["index"], result)
+            staged.append({"source": text, "types": _decl_types(result), "chunk": chunk})
+            env = result["_env"]
+        result = _check(cover, None, timeout_s, env=env)
+        if not result["ok"]:
+            return _stage_error("cover", None, result)
+        staged.append({"source": cover, "types": _decl_types(result)})
+    finally:
+        repl.pinned = False
+    for stage in staged:
+        if not stage["types"] or set(stage["types"]) != set(_decl_names(stage["source"])):
+            reason = "incomplete declaration types"
+            return {"registered": False, "stage": "check", "reason": reason}
+
+    rows = [
+        (f"{name}_header", f"certificate_table {name}: decoder, checker loop, soundness", []),
+        *(
+            (
+                f"{name}_{c['index']}",
+                f"{checker} holds on rows {c['base']}..{c['base'] + c['count'] - 1} of {name}",
+                None,
+            )
+            for c, _ in chunks
+        ),
+        (f"{name}_cover", f"∀ k < {m['total_rows']}, {checker} k ({name}_rowAt k) = true", None),
+    ]
+    db = board.connect()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        for dep in m["dependencies"]:
+            row = board.lemma_row(dep["id"], db)
+            if row["status"] != "proved" or sha256(row["lean_source"] or "") != dep["sha256"]:
+                raise ValueError(f"dependency {dep['id']} changed during the check; retry")
+        again = db.execute(
+            "SELECT 1 FROM cert_registrations WHERE artifact = ?", (artifact,)
+        ).fetchone()
+        if again:
+            db.execute("ROLLBACK")
+            return {**(_existing_registration(artifact) or {}), "rows": m["total_rows"]}
+        ids: list[int] = []
+        for (row_name, statement, _), stage in zip(rows, staged, strict=True):
+            deps = dep_ids if not ids else [*dep_ids, ids[0]]
+            if row_name.endswith("_cover"):
+                deps = [*dep_ids, *ids]
+            found = db.execute(
+                "SELECT id, status, lean_source, deps FROM lemmas WHERE problem = ? AND name = ?",
+                (problem, row_name),
+            ).fetchone()
+            if found is not None:
+                same = (
+                    found["status"] == "proved"
+                    and found["lean_source"] == stage["source"]
+                    and json.loads(found["deps"]) == deps
+                )
+                if not same:
+                    raise ValueError(f"a different lemma named {row_name} already exists")
+                ids.append(found["id"])
+                continue
+            lemma_id = board.add_lemma(
+                problem, row_name, statement, None, deps, board.CERT_OWNER, db
+            )
+            board.record_proved_lemma(lemma_id, stage["source"], stage["types"], db)
+            ids.append(lemma_id)
+        db.execute(
+            "INSERT INTO cert_registrations VALUES (?, ?, ?, ?, ?, ?)",
+            (artifact, problem, ids[0], json.dumps(ids[1:-1]), ids[-1], time.time()),
+        )
+        db.execute("COMMIT")
+    except ValueError as e:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        return {"registered": False, "stage": "commit", "reason": str(e)}
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    finally:
+        db.close()
+    return {
+        "registered": True,
+        "header_id": ids[0],
+        "chunk_ids": ids[1:-1],
+        "cover_id": ids[-1],
+        "rows": m["total_rows"],
+        "artifact": artifact,
+    }
 
 
 @server.tool()
@@ -737,7 +1226,7 @@ def _goal_lemma(
     """
     if any("/-" in c or not _balanced(c) for c in _codes(proof)):
         return None, {"reason": "the proof must be one term with balanced delimiters"}
-    lemma_text = board.lemma_sources(use_lemmas, prefix) if use_lemmas else ""
+    lemma_text = board.lemma_sources(board.lemma_chain(use_lemmas), prefix) if use_lemmas else ""
     for code in _codes(f"{proof}\n{lemma_text}"):
         if found := CONTEXT_COMMANDS.search(code):
             return None, {"reason": f"`{found.group(1)}` is not allowed in goal proofs or lemmas"}
@@ -1024,20 +1513,26 @@ def goal_refute(
 
 
 @server.tool()
-def goal_certificate(problem: str) -> dict[str, Any]:
+def goal_certificate(problem: str, include_proof: bool = False) -> dict[str, Any]:
     """The verdict certificate once the root goal is closed (PROVED) or refuted (DISPROVED):
     the goal lemmas and everything they were checked against, in dependency order and
     without the challenge prefix, ending in `theorem claim : Claim := …` (or `claim_neg`).
-    Pass `proof` to `verdict.submit_verdict` unchanged: comparator is the judge.
+
+    Returns {verdict, root_id, lemma_count, bytes, sha256}; the proof text stays on the
+    server. Submit it by reference: `verdict.submit_verdict(challenge_id, verdict,
+    use_goal_certificate=true, expected_sha256=<sha256>)`; comparator is the judge.
+    `include_proof=true` adds the text, for inspection only.
     """
-    root = board.root_goal(problem)
-    if root is None or root["status"] not in ("closed", "refuted"):
-        status = root["status"] if root else "not created yet"
-        return {"verdict": None, "reason": f"the root goal is {status}"}
-    name = board.lemma_row(root["lemma_id"])["name"]
-    body = board.lemma_sources(board.lemma_chain([root["lemma_id"]]), _challenge_prefix(problem))
-    if root["status"] == "closed":
-        verdict, final = "PROVED", f"theorem claim : Claim := {name}"
-    else:
-        verdict, final = "DISPROVED", f"theorem claim_neg : ¬ Claim := {name}"
-    return {"verdict": verdict, "proof": f"{body}\n\n{final}\n"}
+    cert = goal_proof.assemble(problem, _challenge_prefix(problem))
+    if cert["verdict"] is None:
+        return cert
+    result = {
+        "verdict": cert["verdict"],
+        "root_id": cert["root_id"],
+        "lemma_count": len(cert["lemma_ids"]),
+        "bytes": len(cert["proof"].encode("utf-8")),
+        "sha256": cert["sha256"],
+    }
+    if include_proof:
+        result["proof"] = cert["proof"]
+    return result

@@ -68,6 +68,12 @@ code, pre, .gid, .tally b {
 code { font-size: 0.82em; background: var(--code-bg); padding: 0.05em 0.3em; border-radius: 3px; }
 a { color: var(--lk-keyword); }
 
+.rounds-wrap { overflow-x: auto; }
+table.rounds { border-collapse: collapse; font-size: 0.8rem; width: 100%; }
+table.rounds th, table.rounds td { border-bottom: 1px solid var(--rule); padding: 0.25em 0.45em; text-align: right; white-space: nowrap; }
+table.rounds td:nth-child(5), table.rounds td:last-child { text-align: left; white-space: normal; }
+.na { color: var(--graphite); font-style: italic; }
+
 .sheet {
   max-width: 48rem;
   margin: 2.5rem auto;
@@ -286,6 +292,7 @@ footer {
 <div class="tree">{{tree}}</div>
 </section>
 
+{{rounds}}
 <footer>Challenge <code>{{problem}}</code>. Page written {{generated}} by <code>lemmata-mcp learn</code>. Goal states are set only by Lean checks in the lean server; the explanation is the model's account of them.</footer>
 </main>
 <script>

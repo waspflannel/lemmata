@@ -35,6 +35,8 @@ allowed_tools = [
   "mcp__lean/portfolio",
   "mcp__lean/repair",
   "mcp__lean/register_lemma",
+  "mcp__lean/register_certificate",
+  "mcp__lean/lookup",
   "mcp__lean/step",
   "mcp__lean/batch_check",
   "mcp__lean/goal_split",
@@ -82,6 +84,7 @@ allowed_tools = [
   "mcp__compute/conjecture_mine",
   "mcp__compute/evolve",
   "mcp__compute/certificate_table",
+  "mcp__compute/sequence_diff",
   # verdict
   "mcp__verdict/get_challenge",
   "mcp__verdict/replay_witness",
@@ -225,7 +228,8 @@ args = ["-d", "Ubuntu", "--cd", "~", "--exec", ".lemmata/bin/lemmata-mcp", "lean
 startup_timeout_sec = 120
 tool_timeout_sec = 1800
 enabled_tools = [
-  "check", "portfolio", "repair", "register_lemma", "step", "batch_check",
+  "check", "portfolio", "repair", "register_lemma", "register_certificate", "lookup", "step",
+  "batch_check",
   "goal_split", "goal_close", "goal_refute", "goal_certificate",
 ]
 
@@ -264,7 +268,7 @@ tool_timeout_sec = 3600
 enabled_tools = [
   "enumerate", "graph_search", "sat_solve", "sage", "ideal_cofactors", "interval_sign",
   "gap", "pari", "macaulay2", "mace4", "snappy", "exact_lp", "sos_certificate", "pslq",
-  "local_search", "conjecture_mine", "evolve", "certificate_table",
+  "local_search", "conjecture_mine", "evolve", "certificate_table", "sequence_diff",
 ]
 
 [mcp_servers.verdict]

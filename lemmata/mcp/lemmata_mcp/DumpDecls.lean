@@ -1,6 +1,6 @@
 /-
 Dump every public declaration reachable from a root module as JSON lines:
-{"n": name, "k": kind, "m": module, "t": pretty-printed type}.
+{"n": name, "k": kind, "m": module, "t": pretty-printed type, "d": docstring (≤ 1000 chars)}.
 
   lake env lean --run DumpDecls.lean Mathlib > decls.jsonl
 -/
@@ -36,6 +36,11 @@ unsafe def main (args : List String) : IO Unit := do
         let (fmt, _) ← (MetaM.run' (ppExpr info.type)).toIO ctx { env }
         pure (toString fmt)
       catch _ => pure (toString info.type)
+    -- Docstring of the imported declaration, bounded (empty when absent).
+    let doc : String := match ← findDocString? env name with
+      | some d => String.ofList (d.toList.take 1000)
+      | none => ""
     let line := Json.compress <| Json.mkObj
-      [("n", toString name), ("k", kindOf info), ("m", toString module), ("t", type)]
+      [("n", toString name), ("k", kindOf info), ("m", toString module), ("t", type),
+       ("d", doc)]
     out.putStrLn line
