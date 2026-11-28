@@ -19,14 +19,30 @@ REAL = Path(os.environ.get("LEMMATA_REAL_HOME", Path.home() / ".lemmata"))
 REPO = Path(__file__).resolve().parents[3]  # the checkout root (…/lemmata/mcp/tests)
 RUN = Path(os.environ.get("LEMMATA_RUN", "/mnt/c/Users/jaden/lemmata-run"))
 LINKED = (
-    "bin", "lean", "verify", "index", "oeis", "miniforge3", "formal-conjectures", "pi-base",
-    "loogle", "kimina-venv", "m2", "venv", "graphs", "options.env", "src",
+    "lean", "verify", "miniforge3", "formal-conjectures", "pi-base", "loogle", "kimina-venv",
+    "m2", "venv", "graphs", "options.env", "src",
 )  # fmt: skip
+# Directories whose files are linked one by one, so a test can add or replace files there
+# (a rebuilt index, a fixture b-file, the test's own lemmata-mcp) without touching REAL.
+PER_FILE = {"bin": ("lemmata-mcp",), "index": ("decls.jsonl",), "oeis": ()}
 
 HOME = Path(tempfile.mkdtemp(prefix="lemmata-test-"))
 for name in LINKED:
     if (REAL / name).exists():
         (HOME / name).symlink_to(REAL / name)
+for name, skip in PER_FILE.items():
+    (HOME / name).mkdir()
+    for entry in (REAL / name).iterdir() if (REAL / name).is_dir() else ():
+        if entry.name not in skip and entry.is_file():
+            (HOME / name / entry.name).symlink_to(entry)
+(HOME / "oeis" / "bfiles").mkdir()
+(HOME / "bin" / "lemmata-mcp").write_text(
+    "#!/bin/sh\n"
+    f'export PATH="{HOME}/bin:{Path.home()}/.elan/bin:/usr/local/bin:/usr/bin:/bin"\n'
+    f'export LEMMATA_HOME="{HOME}"\n'
+    f'exec "{sys.executable}" -m lemmata_mcp "$@"\n'
+)
+(HOME / "bin" / "lemmata-mcp").chmod(0o755)
 (HOME / "state").mkdir()
 (HOME / "scratch").mkdir()
 if (REAL / "state" / "learn-vendor").exists():  # offline Learn pages
@@ -146,6 +162,22 @@ def freeze_fixture(
     )
     db.close()
     return cid
+
+
+def freeze_checked(title: str, claim: str, preamble: str = "", **kw) -> str:
+    """A challenge frozen the real way (Challenge.lean elaborated) in the test home."""
+    from lemmata_mcp import verdict_server
+
+    result = verdict_server._freeze(title, claim, title, preamble, **kw)
+    assert result["frozen"], result
+    return result["challenge_id"]
+
+
+def stop_repl() -> None:
+    """Free the in-process REPL (about 7 GB) before a server subprocess starts its own."""
+    import lemmata_mcp.lean_server as lean
+
+    lean.repl._kill()
 
 
 def windows_temp() -> Path | None:

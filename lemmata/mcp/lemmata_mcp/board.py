@@ -48,11 +48,12 @@ CREATE TABLE IF NOT EXISTS lemmas (
   UNIQUE (problem, name)
 );
 CREATE TABLE IF NOT EXISTS project_decls (
-  name TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
   type TEXT NOT NULL,
   lemma_id INTEGER NOT NULL REFERENCES lemmas(id),
   source_sha TEXT NOT NULL,
-  created_at REAL NOT NULL
+  created_at REAL NOT NULL,
+  PRIMARY KEY (lemma_id, name)
 );
 CREATE TABLE IF NOT EXISTS dead_ends (
   id INTEGER PRIMARY KEY,
@@ -163,6 +164,14 @@ CREATE TABLE IF NOT EXISTS attempts (
   approach TEXT NOT NULL DEFAULT '[]',
   created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cert_registrations (
+  artifact TEXT PRIMARY KEY,
+  problem TEXT NOT NULL,
+  header_id INTEGER NOT NULL REFERENCES lemmas(id),
+  chunk_ids TEXT NOT NULL,
+  cover_id INTEGER NOT NULL REFERENCES lemmas(id),
+  created_at REAL NOT NULL
+);
 CREATE UNIQUE INDEX IF NOT EXISTS dead_ends_provenance
   ON dead_ends (problem, attempt_id, group_key) WHERE attempt_id IS NOT NULL;
 """
@@ -172,8 +181,10 @@ def connect() -> sqlite3.Connection:
     STATE.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=30000")
+    # Setting the mode needs a lock it does not wait for; once WAL, reading it needs none.
+    if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+        db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
     have = {r["name"] for r in db.execute("PRAGMA table_info(dead_ends)")}
     for column, kind in DEAD_END_PROVENANCE.items():
@@ -182,7 +193,36 @@ def connect() -> sqlite3.Connection:
             with contextlib.suppress(sqlite3.OperationalError):
                 db.execute(f"ALTER TABLE dead_ends ADD COLUMN {column} {kind}")
     db.executescript(ATTEMPTS_SCHEMA)
+    _migrate_project_decls(db)
     return db
+
+
+def _migrate_project_decls(db: sqlite3.Connection) -> None:
+    """Older databases key project_decls by declaration name alone, so a same-named
+    declaration of another challenge replaced the first. Rekey by (lemma_id, name), keeping
+    every row."""
+    pk = [r["name"] for r in db.execute("PRAGMA table_info(project_decls)") if r["pk"]]
+    if pk != ["name"]:
+        return
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        pk = [r["name"] for r in db.execute("PRAGMA table_info(project_decls)") if r["pk"]]
+        if pk == ["name"]:
+            db.execute(
+                "CREATE TABLE project_decls_v2 (name TEXT NOT NULL, type TEXT NOT NULL,"
+                " lemma_id INTEGER NOT NULL REFERENCES lemmas(id), source_sha TEXT NOT NULL,"
+                " created_at REAL NOT NULL, PRIMARY KEY (lemma_id, name))"
+            )
+            db.execute(
+                "INSERT INTO project_decls_v2 SELECT name, type, lemma_id, source_sha, created_at"
+                " FROM project_decls"
+            )
+            db.execute("DROP TABLE project_decls")
+            db.execute("ALTER TABLE project_decls_v2 RENAME TO project_decls")
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
 
 
 def _rows(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
@@ -282,9 +322,12 @@ def record_proved_lemma(
     db = db or connect()
     ref = sha256(source)
     update_lemma(lemma_id, db, status="proved", proof_ref=f"lean:{ref}", lean_source=source)
+    # Only this lemma's own index rows change; a stale declaration of an older source goes.
+    db.execute("DELETE FROM project_decls WHERE lemma_id = ?", (lemma_id,))
     for name, type_ in decl_types.items():
         db.execute(
-            "INSERT OR REPLACE INTO project_decls VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO project_decls (name, type, lemma_id, source_sha, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
             (name, type_, lemma_id, ref, time.time()),
         )
     return ref
@@ -307,10 +350,12 @@ def strip_prefix(source: str, prefix: str) -> str:
     return split_prefix(source, prefix)[1]
 
 
-def lemma_sources(lemma_ids: list[int], prefix: str | None = None) -> str:
+def lemma_sources(
+    lemma_ids: list[int], prefix: str | None = None, db: sqlite3.Connection | None = None
+) -> str:
     """Lean source of proved lemmas, in the given order, for use as a preamble. With `prefix`,
     each source loses its leading copy of it, so the caller can emit the prefix once."""
-    db = connect()
+    db = db or connect()
     parts = []
     for lemma_id in lemma_ids:
         row = db.execute(
@@ -455,6 +500,8 @@ def evolve_sample(run_id: str, k: int) -> dict[str, Any]:
 
 GOAL_STATEMENT_CHARS = 300
 GOAL_OWNER = "lean:goal-tree"  # owner of every goal lemma; workers' tools refuse to touch them
+CERT_OWNER = "lean:certificate"  # rows lean.register_certificate generated from an artifact
+SERVER_OWNERS = (GOAL_OWNER, CERT_OWNER)
 ROUND_PHASES = ("begin", "end")
 
 
@@ -569,25 +616,42 @@ def iff_declaration(problem: str, goal: str, child: str) -> str | None:
     return None
 
 
-def lemma_row(lemma_id: int) -> dict[str, Any]:
-    row = connect().execute("SELECT * FROM lemmas WHERE id = ?", (lemma_id,)).fetchone()
+def lemma_row(lemma_id: int, db: sqlite3.Connection | None = None) -> dict[str, Any]:
+    row = (db or connect()).execute("SELECT * FROM lemmas WHERE id = ?", (lemma_id,)).fetchone()
     if row is None:
         raise ValueError(f"no lemma {lemma_id}")
     return {**dict(row), "deps": json.loads(row["deps"])}
 
 
-def lemma_chain(goal_lemma_ids: list[int]) -> list[int]:
-    """Goal lemmas with the lemmas each was checked against, in an order that elaborates:
-    each lemma's own `deps` (its checked use_lemmas list), then the lemma, first copy kept."""
-    out: dict[int, None] = {}
-    for lemma_id in goal_lemma_ids:
-        out |= dict.fromkeys([*lemma_row(lemma_id)["deps"], lemma_id])
-    return list(out)
+def lemma_chain(lemma_ids: list[int], db: sqlite3.Connection | None = None) -> list[int]:
+    """`lemma_ids` with everything they were checked against, in an order that elaborates:
+    a depth-first postorder over the stored `deps` (each lemma's checked use_lemmas list), so
+    every dependency precedes its users and a shared ancestor appears once. A missing row or
+    a dependency cycle raises before anything is checked or stored."""
+    db = db or connect()
+    done: dict[int, None] = {}
+    visiting: set[int] = set()
+
+    def visit(lemma_id: int) -> None:
+        if lemma_id in done:
+            return
+        if lemma_id in visiting:
+            raise ValueError(f"dependency cycle through lemma {lemma_id}")
+        visiting.add(lemma_id)
+        for dep in lemma_row(lemma_id, db)["deps"]:
+            visit(dep)
+        visiting.discard(lemma_id)
+        done[lemma_id] = None
+
+    for lemma_id in lemma_ids:
+        visit(lemma_id)
+    return list(done)
 
 
 def is_goal_lemma(lemma_id: int) -> bool:
+    """A server-generated lemma (goal tree or registered certificate artifact)."""
     row = connect().execute("SELECT owner FROM lemmas WHERE id = ?", (lemma_id,)).fetchone()
-    return row is not None and row["owner"] == GOAL_OWNER
+    return row is not None and row["owner"] in SERVER_OWNERS
 
 
 def refuse_goal_lemma(lemma_id: int) -> None:
@@ -717,9 +781,9 @@ def kill_split(problem: str, split_id: int, parent_id: int) -> None:
         )
 
 
-def root_goal(problem: str) -> dict[str, Any] | None:
+def root_goal(problem: str, db: sqlite3.Connection | None = None) -> dict[str, Any] | None:
     row = (
-        connect()
+        (db or connect())
         .execute("SELECT * FROM goals WHERE problem = ? AND parent_id IS NULL", (problem,))
         .fetchone()
     )
@@ -958,8 +1022,8 @@ def lemma_add(
     owner: str | None = None,
 ) -> dict[str, Any]:
     """Add a lemma node. `deps` are ids of lemmas it uses (must keep the DAG acyclic)."""
-    if owner == GOAL_OWNER:
-        raise ValueError(f"owner {GOAL_OWNER!r} is reserved for the lean server")
+    if owner in SERVER_OWNERS:
+        raise ValueError(f"owner {owner!r} is reserved for the lean server")
     return {"id": add_lemma(problem, name, statement, lean_statement, deps or [], owner)}
 
 
@@ -988,8 +1052,8 @@ def lemma_update(
         }.items()
         if v is not None
     }
-    if owner == GOAL_OWNER:
-        raise ValueError(f"owner {GOAL_OWNER!r} is reserved for the lean server")
+    if owner in SERVER_OWNERS:
+        raise ValueError(f"owner {owner!r} is reserved for the lean server")
     refuse_goal_lemma(lemma_id)
     if status is not None and lemma_row(lemma_id)["status"] == "proved":
         raise ValueError(f"lemma {lemma_id} is proved; its status cannot change")

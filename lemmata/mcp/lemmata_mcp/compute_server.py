@@ -4,20 +4,33 @@ server's independent replay, and UNSAT is evidence, never a proof by itself."""
 
 from __future__ import annotations
 
-import itertools
+import functools
 import json
 import re
 import time
+import uuid
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from pysat.card import CardEnc
 from pysat.formula import CNF, IDPool
 
-from . import board, solvers
+from . import board, cert_artifact, solvers
 from .cas import Sage
 from .cas import ideal_cofactors as cas_ideal_cofactors
-from .common import HOME, PINS, STATE, run, run_job, sha256, tool_path
+from .common import (
+    HOME,
+    PINS,
+    SCRATCH,
+    STATE,
+    WORK_PROJECT,
+    run,
+    run_job,
+    sandboxed,
+    sha256,
+    tool_path,
+)
 from .jobs import TABLE_MAX_ROWS, check_table_row
 
 sage_worker = Sage()
@@ -400,41 +413,6 @@ def sos_certificate(polynomial: str, timeout_s: int = 120, max_basis: int = 120)
 # --- certificate tables for kernel checks -------------------------------------------------
 
 LEAN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
-INLINE_CHARS = 60_000  # chunk text returned inline up to this size; larger ones stay on disk
-
-
-def _table_header(name: str, field_bits: list[int]) -> str:
-    """The decoder, the fuel-recursive checker and its soundness lemma for one row layout."""
-    width = sum(field_bits)
-    fields, offset = [], 0
-    for bits in field_bits:
-        fields.append(f"(r >>> {offset}) % 2 ^ {bits}" if offset else f"r % 2 ^ {bits}")
-        offset += bits
-    return f"""\
--- certificate_table `{name}`: fields {field_bits} bits, row k at bit {width} * k of a chunk.
-def {name}Row (r : ℕ) : List ℕ := [{", ".join(fields)}]
-
-/-- `{name}All chk n i t`: `chk` holds on rows 0..n-1 of `t`, row k with index `i + k`.
-Recursion on the fuel `n` through `Nat.rec`, so the kernel reduces it directly. -/
-noncomputable def {name}All (chk : ℕ → List ℕ → Bool) (n : ℕ) : ℕ → ℕ → Bool :=
-  Nat.rec (motive := fun _ => ℕ → ℕ → Bool) (fun _ _ => true)
-    (fun _ ih i t => chk i ({name}Row t) && ih (i + 1) (t >>> {width})) n
-
-theorem {name}All_sound (chk : ℕ → List ℕ → Bool) (n : ℕ) :
-    ∀ i t, {name}All chk n i t = true →
-      ∀ k < n, chk (i + k) ({name}Row (t >>> ({width} * k))) = true := by
-  induction n with
-  | zero => intro i t _ k hk; omega
-  | succ n ih =>
-    intro i t h k hk
-    have h' : chk i ({name}Row t) = true ∧ {name}All chk n (i + 1) (t >>> {width}) = true :=
-      Bool.and_eq_true_iff.mp h
-    rcases k with _ | k
-    · simpa using h'.1
-    · have := ih (i + 1) (t >>> {width}) h'.2 k (by omega)
-      rwa [← Nat.shiftRight_add, show {width} + {width} * k = {width} * (k + 1) by ring,
-        show i + 1 + k = i + (k + 1) by omega] at this
-"""
 
 
 @server.tool()
@@ -445,20 +423,25 @@ def certificate_table(
     name: str = "tbl",
     problem: str | None = None,
     timeout_s: int = 600,
+    checker: str | None = None,
+    use_lemmas: list[int] | None = None,
+    inline: bool = False,
 ) -> dict[str, Any]:
     """Pack a computed table into Nat literals for a kernel-checked finite check in Lean.
 
     `generator` is Python defining rows() that yields tuples of non-negative ints, one field
     per entry of `field_bits` (each value < 2^bits). It runs sandboxed. Rows are split into
-    chunks of `chunk_rows`; each chunk is one hex literal `def <name>_<i> : ℕ`, so the
-    elaborator parses one numeral instead of a huge List. `header` defines `<name>Row`
-    (decoder), `<name>All chk n i t` (fuel recursion via Nat.rec) and `<name>All_sound`
-    (each of rows 0..n-1 satisfies `chk (i + k) row`). Write `chk : ℕ → List ℕ → Bool`,
-    then check each chunk with `template` (`decide +kernel`, never `by decide` or
-    native_decide) and register it; chunk i starts at global row index `base`. Chunk text
-    above 60k characters is saved under ~/.lemmata/state/artifacts/cert only: lower
-    `chunk_rows` to get it inline. Coverage (with `problem`) means the table was generated,
-    not that Lean checked it.
+    chunks of `chunk_rows`, each one packed Nat. The result is a content-addressed
+    `artifact` (64 hex digits) stored server-side; the packed literals never come back.
+
+    To register it, first register a checker `chk : ℕ → List ℕ → Bool` (row index, decoded
+    row) with lean.register_lemma, then pass `problem`, `checker` (its Lean name) and
+    `use_lemmas` (that lemma's id) here, and call `lean.register_certificate(artifact)`: the
+    server generates the header (`<name>Row`, `<name>All`, `<name>All_sound`), one kernel
+    check per chunk (`decide +kernel`) and `<name>_cover : ∀ k < rows, chk k (<name>_rowAt k)
+    = true`, and registers them all. Linking that to the claim is your own Lean proof.
+    `inline=True` adds the old Lean text (header, chunk literals, templates) for diagnosis.
+    Coverage (with `problem`) means the table was generated, not that Lean checked it.
     """
     # ponytail: one fixed-width packing; add variable-width/delta encoding past ~10^6 rows
     if not field_bits or not all(type(b) is int and 0 < b <= 4096 for b in field_bits):
@@ -467,6 +450,11 @@ def certificate_table(
         raise ValueError("chunk_rows must be at least 1")
     if not LEAN_NAME.fullmatch(name):
         raise ValueError("name must be a plain Lean identifier like tbl")
+    deps: list[dict[str, Any]] = []
+    if checker is not None or use_lemmas:
+        if problem is None or checker is None:
+            raise ValueError("registration needs problem, checker and use_lemmas together")
+        deps = cert_artifact.checker_deps(problem, checker, use_lemmas or [])
     job = {"kind": "table", "generator": generator, "field_bits": field_bits}
     result = run_job(job, timeout_s)
     if "rows" not in result:
@@ -476,48 +464,64 @@ def certificate_table(
         raise ValueError(f"rows() must yield 1..{TABLE_MAX_ROWS} rows")
     for i in range(len(rows)):  # the sandbox output is untrusted
         check_table_row(i, rows[i], field_bits)
-    stream = json.dumps(rows, separators=(",", ":"))
-    digest = sha256(stream)
-    key = sha256(f"{digest}|{name}|{field_bits}|{chunk_rows}")
-    directory = STATE / "artifacts" / "cert" / key[:16]
-    directory.mkdir(parents=True, exist_ok=True)
-    header = _table_header(name, field_bits)
-    (directory / "header.lean").write_text(header)
-    width, offsets = sum(field_bits), list(itertools.accumulate(field_bits[:-1], initial=0))
-    chunks = []
+    digest = cert_artifact.rows_sha256(rows)
+    header = cert_artifact._table_header(name, field_bits)
+    files, chunks, inline_chunks = {"header.lean": header}, [], []
     for start in range(0, len(rows), chunk_rows):  # no enumerate(): the tool shadows it
         index = start // chunk_rows
         part = rows[start : start + chunk_rows]
-        packed = 0
-        for row in reversed(part):
-            value = sum(v << off for v, off in zip(row, offsets, strict=True))
-            packed = (packed << width) | value
+        packed = cert_artifact.pack(part, field_bits)
         text = (
             f"def {name}_{index} : ℕ := 0x{packed:x}\ndef {name}_{index}_len : ℕ := {len(part)}\n"
         )
-        path = directory / f"chunk_{index}.lean"
-        path.write_text((header + "\n" if index == 0 else "") + text)
-        chunk = {
-            "index": index,
-            "base": start,
-            "rows": len(part),
-            "first_key": part[0][0],
-            "last_key": part[-1][0],
-            "path": str(path),
-            "template": f"theorem {name}_{index}_ok : {name}All chk {name}_{index}_len {start} "
-            f"{name}_{index} = true := by decide +kernel",
-        }
-        if len(text) <= INLINE_CHARS:
-            chunk["lean"] = text
-        chunks.append(chunk)
-    result |= {
-        "sha256": digest,
-        "rows": len(rows),
-        "artifact": str(directory),
-        "header": header,
+        file_text = (header + "\n" if index == 0 else "") + text
+        files[f"chunk_{index}.lean"] = file_text
+        chunks.append(
+            {
+                "index": index,
+                "base": start,
+                "count": len(part),
+                "packed_hex": f"{packed:x}",
+                "file_sha256": sha256(file_text),
+            }
+        )
+        inline_chunks.append(
+            {
+                "index": index,
+                "base": start,
+                "rows": len(part),
+                "first_key": part[0][0],
+                "last_key": part[-1][0],
+                "template": f"theorem {name}_{index}_ok : {name}All chk {name}_{index}_len "
+                f"{start} {name}_{index} = true := by decide +kernel",
+                "lean": text,
+            }
+        )
+    manifest = {
+        "version": cert_artifact.MANIFEST_VERSION,
+        "problem": problem,
+        "name": name,
+        "field_bits": field_bits,
+        "chunk_rows": chunk_rows,
+        "total_rows": len(rows),
+        "checker": checker,
+        "dependencies": deps,
+        "rows_sha256": digest,
+        "generator_sha256": sha256(generator),
         "chunks": chunks,
+    }
+    artifact = cert_artifact.write(manifest, files)
+    result |= {
+        "artifact": artifact,
+        "rows": len(rows),
+        "chunk_count": len(chunks),
+        "rows_sha256": digest,
+        "field_bits": field_bits,
+        "registrable": checker is not None,
         "outcome": "no_witness_in_domain",
     }
+    if inline:
+        result |= {"header": header, "chunks": inline_chunks}
     bounds = {
         "first_key": rows[0][0],
         "last_key": rows[-1][0],
@@ -526,9 +530,214 @@ def certificate_table(
         "field_bits": field_bits,
         "rows_sha": digest,
         "generator_sha": sha256(generator),
+        "artifact": artifact,
     }
     shard = {"index": 0, "count": 1}
-    _record(problem, None, "certificate_table", result, bounds, shard, [], str(directory))
+    directory = str(cert_artifact.CERT_DIR / artifact)
+    _record(problem, None, "certificate_table", result, bounds, shard, [], directory)
+    return result
+
+
+# --- sequence differential check (G.9) ------------------------------------------------------
+
+SEQ_MAX_COUNT = 256
+SEQ_LINE = re.compile(r"^@@ (-?\d+) (-?\d+)$")
+QUALIFIED = re.compile(r"[A-Za-z_][\w']*(?:\.[A-Za-z_][\w']*)*")
+ADAPTER_TYPE = re.compile(r"^∀ \((\w+) : ℕ\), ([\w.']+) \1 = ([\w.']+) \1$")
+
+
+def _adapter(problem: str, lean_name: str, lemma_id: int) -> dict[str, Any]:
+    """An executable stand-in for the frozen function: a proved lemma of `problem` declaring
+    `A` and a theorem `T : ∀ (n : ℕ), A n = lean_name n`."""
+    row = board.lemma_row(lemma_id)
+    if row["problem"] != problem or row["status"] != "proved" or not row["lean_source"]:
+        raise ValueError(f"adapter {lemma_id} is not a proved lemma of {problem}")
+    db = board.connect()
+    for decl in db.execute("SELECT name, type FROM project_decls WHERE lemma_id = ?", (lemma_id,)):
+        typ = board.normalize_goal(decl["type"].split(" : ", 1)[-1])
+        match = ADAPTER_TYPE.match(typ)
+        if match and match.group(3) in (lean_name, lean_name.rsplit(".", 1)[-1]):
+            return {
+                "lemma_id": lemma_id,
+                "sha256": sha256(row["lean_source"]),
+                "function": match.group(2),
+                "theorem": decl["name"],
+            }
+    raise ValueError(f"adapter {lemma_id} proves no `∀ (n : ℕ), A n = {lean_name} n`")
+
+
+@functools.cache
+def _lean_env() -> dict[str, str]:
+    """LEAN_PATH/LEAN_SYSROOT of the work project (as the warm REPL computes them)."""
+    from .repl import Repl
+
+    return Repl()._lean_env()
+
+
+def _lean_terms(
+    c: dict[str, Any], lean_name: str, indices: list[int], adapter: dict | None, timeout: float
+) -> tuple[dict[int, int], str | None, bool]:
+    """(values, error, unavailable) from one sandboxed `lake env lean` on the frozen prefix."""
+    from .lean_server import _decl_names
+    from .verdict_server import _prefix
+
+    prefix = _prefix(c)
+    if lean_name not in _decl_names(prefix):
+        return {}, f"`{lean_name}` is not defined in the frozen preamble", True
+    term, extra = lean_name, ""
+    if adapter is not None:
+        chain = board.lemma_chain([adapter["lemma_id"]])
+        extra = board.lemma_sources(chain, prefix) + (
+            f"\n\nexample : ∀ n : ℕ, {adapter['function']} n = {lean_name} n := "
+            f"{adapter['theorem']}\n"
+        )
+        term = adapter["function"]
+    evals = "\n".join(
+        f'#eval IO.println ("@@ {i} " ++ toString (lemmataSeqTerm {i}))' for i in indices
+    )
+    source = (
+        "\n".join(f"import {m}" for m in c["imports"])
+        + f"\n\n{prefix}\n{extra}\n"
+        + f"def lemmataSeqTerm (k : ℕ) : ℤ := (({term} k : _) : ℤ)\n\n{evals}\n"
+    )
+    directory = SCRATCH / "seqdiff"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"S{uuid.uuid4().hex[:12]}.lean"
+    path.write_text(source, encoding="utf-8")
+    env = _lean_env()
+    try:
+        lean_bin = str(Path(env["LEAN_SYSROOT"]) / "bin" / "lean")
+        cmd = sandboxed([lean_bin, str(path)], env, [SCRATCH])
+        code, out, err = run(cmd, timeout=max(1.0, timeout), cwd=WORK_PROJECT, env=env)
+    finally:
+        path.unlink(missing_ok=True)
+    values = {}
+    for line in out.splitlines():
+        if match := SEQ_LINE.match(line.strip()):
+            values[int(match.group(1))] = int(match.group(2))
+    errors = [line for line in (out + err).splitlines() if ": error" in line]
+    if errors:
+        unavailable = any("noncomputable" in e or "failed to compile" in e for e in errors)
+        return values, errors[0].split(": error", 1)[-1].strip()[:500], unavailable or not values
+    if code is None:
+        return values, f"Lean evaluation timed out after {timeout:.0f} s", False
+    return values, None, False
+
+
+def _sage_terms(code: str, indices: list[int], timeout: float) -> tuple[dict[int, int], str | None]:
+    probe = (
+        f"{code}\n"
+        f"for _n in {indices!r}:\n"
+        "    _v = term(_n)\n"
+        "    if not ((type(_v) is int) or (hasattr(_v, 'parent') and _v.parent() is ZZ)):\n"
+        "        raise TypeError('term(%s) is not an exact integer: %r' % (_n, _v))\n"
+        "    print('@@', _n, _v)\n"
+    )
+    result = sage_worker.run(probe, max(1, int(timeout)), reset=True)
+    values = {}
+    for line in str(result.get("stdout") or "").splitlines():
+        if match := SEQ_LINE.match(line.strip()):
+            values[int(match.group(1))] = int(match.group(2))
+    error = None if result.get("ok") else str(result.get("error") or "Sage failed")[-500:]
+    return values, error
+
+
+@server.tool()
+def sequence_diff(
+    problem: str,
+    lean_name: str,
+    sage_code: str,
+    oeis_id: str,
+    count: int = 20,
+    start: int | None = None,
+    timeout_s: int = 60,
+    adapter_lemma: int | None = None,
+) -> dict[str, Any]:
+    """Compare a frozen Lean sequence, a Sage definition and the OEIS b-file term by term.
+
+    `lean_name`: a function ℕ → ℕ or ℕ → ℤ defined in the challenge's frozen preamble,
+    evaluated with `#eval` (sandboxed); a noncomputable definition gives `lean_unavailable`,
+    or pass `adapter_lemma`, a proved lemma declaring an executable `A` and a theorem
+    `∀ (n : ℕ), A n = lean_name n`. `sage_code` defines term(n) returning exact integers
+    (fresh Sage namespace). `oeis_id` (A000045) is read from the operator-cached b-file only.
+    Indices start..start+count-1 (default: the b-file's first index; count ≤ 256); one
+    `timeout_s` budget covers both engines. Returns rows of {index, lean, sage, oeis}
+    (decimal strings or null) and status match | mismatch | incomplete (any missing value,
+    gap or timeout). Advisory only: never a verdict, nothing is submitted.
+    """
+    from .library_server import read_bfile
+    from .verdict_server import _challenge
+
+    started = time.monotonic()
+    deadline = started + timeout_s
+    if not 1 <= count <= SEQ_MAX_COUNT:
+        raise ValueError(f"count must be 1..{SEQ_MAX_COUNT}")
+    if not QUALIFIED.fullmatch(lean_name):
+        raise ValueError("lean_name must be a qualified Lean identifier")
+    c = _challenge(problem)
+    errors: dict[str, str] = {}
+    try:
+        bfile = read_bfile(oeis_id)
+    except FileNotFoundError as e:
+        bfile, errors["oeis"] = None, f"{e}; the operator preloads b-files"
+    terms = bfile["terms"] if bfile else {}
+    if start is None:
+        start = next(iter(terms), 0)
+    if start < 0:
+        raise ValueError("start must be a natural number (the Lean function takes ℕ)")
+    indices = list(range(start, start + count))
+    adapter = None
+    status_unavailable = False
+    lean: dict[int, int] = {}
+    try:
+        if adapter_lemma is not None:
+            adapter = _adapter(problem, lean_name, adapter_lemma)
+        lean, lean_error, status_unavailable = _lean_terms(
+            c, lean_name, indices, adapter, deadline - time.monotonic()
+        )
+        if lean_error:
+            errors["lean"] = lean_error
+    except ValueError as e:
+        errors["lean"], status_unavailable = str(e), True
+    sage: dict[int, int] = {}
+    remaining = deadline - time.monotonic()
+    if remaining < 1:
+        errors["sage"] = "no time left for Sage"
+    else:
+        sage, sage_error = _sage_terms(sage_code, indices, remaining)
+        if sage_error:
+            errors["sage"] = sage_error
+
+    def text(value: int | None) -> str | None:
+        return None if value is None else str(value)
+
+    rows, first = [], None
+    for i in indices:
+        row = {"index": i, "lean": text(lean.get(i)), "sage": text(sage.get(i))}
+        row["oeis"] = text(terms.get(i))
+        rows.append(row)
+        present = {v for k, v in row.items() if k != "index" and v is not None}
+        if first is None and len(present) > 1:
+            first = row
+    complete = all(r["lean"] and r["sage"] and r["oeis"] for r in rows)
+    status = "mismatch" if first else "match" if complete else "incomplete"
+    result = {
+        "status": status,
+        "problem": problem,
+        "lean_name": lean_name,
+        "oeis_id": oeis_id,
+        "bfile_sha256": bfile["sha256"] if bfile else None,
+        "start": start,
+        "count": count,
+        "rows": rows,
+        "first_difference": first,
+        "errors": errors,
+        "elapsed_ms": round((time.monotonic() - started) * 1000),
+    }
+    if status_unavailable:
+        result["lean_unavailable"] = True
+    if adapter is not None:
+        result["adapter"] = adapter
     return result
 
 

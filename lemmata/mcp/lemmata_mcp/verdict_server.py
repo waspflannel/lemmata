@@ -615,6 +615,8 @@ def submit_verdict(
     witness: dict[str, Any] | None = None,
     summary: str | None = None,
     evidence: dict[str, Any] | None = None,
+    use_goal_certificate: bool = False,
+    expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Finish the thread with PROVED, DISPROVED or UNRESOLVED.
 
@@ -623,13 +625,57 @@ def submit_verdict(
     the frozen variables). UNRESOLVED: `summary` of what was established and the exact gap;
     `evidence` may cite whiteboard lemma ids, coverage ids and SAT artifacts. No `sorry`,
     native_decide or extra axioms; a SAT/UNSAT result is never a certificate by itself.
+
+    By reference (after the goal tree's root closed or was refuted): leave `proof` out and
+    pass `use_goal_certificate=true` with `expected_sha256` = the `sha256` from
+    lean.goal_certificate. The server reassembles the certificate of this challenge's goal
+    tree itself and judges it exactly like an inline proof.
     """
     if verdict not in VERDICTS:
         raise ValueError(f"verdict must be one of {VERDICTS}")
     c = _challenge(challenge_id)
-    certificate = {"proof": proof, "witness": witness, "summary": summary, "evidence": evidence}
+    certificate: dict[str, Any] = {
+        "proof": proof,
+        "witness": witness,
+        "summary": summary,
+        "evidence": evidence,
+    }
     accepted, reason, log, details = False, "", None, {}
-    if verdict == "UNRESOLVED":
+    cert_digest = None
+    reference_error = None
+    if expected_sha256 is not None and not use_goal_certificate:
+        reference_error = "expected_sha256 is only valid with use_goal_certificate"
+    elif use_goal_certificate:
+        if verdict == "UNRESOLVED":
+            reference_error = "use_goal_certificate certifies PROVED or DISPROVED only"
+        elif proof is not None or witness is not None:
+            reference_error = "use_goal_certificate excludes an inline proof or witness"
+        elif expected_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+            reference_error = "expected_sha256 must be 64 lowercase hex digits"
+        else:
+            from . import goal_proof
+
+            try:
+                cert = goal_proof.assemble(challenge_id, _prefix(c))
+            except ValueError as e:
+                cert = {"verdict": None, "reason": f"goal certificate chain is broken: {e}"}
+            if cert["verdict"] is None:
+                reference_error = cert["reason"]
+            elif cert["verdict"] != verdict:
+                reference_error = f"the goal tree certifies {cert['verdict']}, not {verdict}"
+            elif expected_sha256 is not None and expected_sha256 != cert["sha256"]:
+                reference_error = "the goal certificate changed since its sha256 was read"
+            else:
+                proof, cert_digest = cert["proof"], cert["sha256"]
+                certificate["proof"] = proof
+                certificate["goal_certificate"] = {
+                    "sha256": cert_digest,
+                    "root_id": cert["root_id"],
+                    "lemma_ids": cert["lemma_ids"],
+                }
+    if reference_error is not None:
+        reason = reference_error
+    elif verdict == "UNRESOLVED":
         accepted = bool(summary and summary.strip())
         reason = "recorded" if accepted else "UNRESOLVED needs a summary"
     elif verdict == "PROVED" and witness is not None:
@@ -682,13 +728,16 @@ def submit_verdict(
                 f"an accepted {other} already exists: the frozen statement or the "
                 "checker is inconsistent; escalate to a human"
             )
-    return {
+    result = {
         "accepted": accepted,
         "verdict": verdict,
         "reason": reason,
         "conflict": conflict,
         "details": {k: v for k, v in details.items() if k != "lean_prefix"},
     }
+    if cert_digest is not None:
+        result["certificate_sha256"] = cert_digest
+    return result
 
 
 def freeze_cli(spec_path: str) -> None:

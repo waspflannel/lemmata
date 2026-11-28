@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import functools
 import gzip
+import hashlib
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -52,7 +54,10 @@ def _package_revisions() -> dict[str, str]:
     manifest = json.loads((WORK_PROJECT / "lake-manifest.json").read_text())
     roots: dict[str, str] = {}
     for package in manifest["packages"]:
-        directory = WORK_PROJECT / ".lake" / "packages" / package["name"]
+        # Lake writes «quoted» names into the manifest but plain directory names on disk.
+        directory = WORK_PROJECT / ".lake" / "packages" / package["name"].strip("«»")
+        if not directory.is_dir():
+            continue
         label = f"{package['name']}@{package['rev']}"
         for entry in directory.iterdir():
             if entry.suffix == ".lean" or (entry.is_dir() and not entry.name.startswith(".")):
@@ -63,26 +68,37 @@ def _package_revisions() -> dict[str, str]:
     return roots
 
 
+INDEX_VERSION = 2  # 2: docstrings indexed (DumpDecls "d")
+DOC_CHARS = 500  # docstring text returned per hit
+
+
 def build_index(jsonl: Path) -> None:
-    """Build the SQLite FTS index from DumpDecls.lean output (setup-wsl.sh step `index`)."""
+    """Build the SQLite FTS index from DumpDecls.lean output (setup-wsl.sh step `index`):
+    into a temporary file first, then atomically over the old index."""
     INDEX_DB.parent.mkdir(parents=True, exist_ok=True)
-    INDEX_DB.unlink(missing_ok=True)
     roots = _package_revisions()
-    db = sqlite3.connect(INDEX_DB)
+    tmp = INDEX_DB.with_name(f"{INDEX_DB.name}.{os.getpid()}.tmp")
+    tmp.unlink(missing_ok=True)
+    db = sqlite3.connect(tmp)
     db.executescript(
         "CREATE VIRTUAL TABLE decls USING fts5(name, kind UNINDEXED, module UNINDEXED,"
-        " type, revision UNINDEXED);"
+        " type, revision UNINDEXED, doc);"
         "CREATE TABLE names (name TEXT PRIMARY KEY, rowid_ INTEGER);"
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
     )
     with jsonl.open(encoding="utf-8") as lines:
         rows = []
         for line in lines:
             d = json.loads(line)
             revision = roots.get(d["m"].split(".")[0], "unknown")
-            rows.append((d["n"], d["k"], d["m"], " ".join(d["t"].split()), revision))
-    db.executemany("INSERT INTO decls VALUES (?, ?, ?, ?, ?)", rows)
+            doc = " ".join((d.get("d") or "").split())
+            rows.append((d["n"], d["k"], d["m"], " ".join(d["t"].split()), revision, doc))
+    db.executemany("INSERT INTO decls VALUES (?, ?, ?, ?, ?, ?)", rows)
     db.execute("INSERT OR IGNORE INTO names SELECT name, rowid FROM decls")
+    db.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
     db.commit()
+    db.close()
+    os.replace(tmp, INDEX_DB)
     print(f"indexed {len(rows)} declarations into {INDEX_DB}")
 
 
@@ -95,14 +111,98 @@ def _index() -> sqlite3.Connection:
     return db
 
 
+@functools.cache
+def _index_version() -> int:
+    try:
+        row = _index().execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
+    except sqlite3.OperationalError:  # built before docstrings were indexed
+        return 1
+    return int(row["value"]) if row else 1
+
+
 def _decl(row: sqlite3.Row) -> dict[str, Any]:
-    return {
+    out = {
         "name": row["name"],
         "kind": row["kind"],
         "type": row["type"],
         "import": f"import {row['module']}",
         "revision": row["revision"],
     }
+    if "doc" in row.keys() and row["doc"]:  # noqa: SIM118 (sqlite3.Row: `in` reads values)
+        out["doc"] = row["doc"][:DOC_CHARS]
+    return out
+
+
+def _edit_distance(a: str, b: str) -> int:
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb)))
+        previous = current
+    return previous[-1]
+
+
+def _tokens(name: str) -> list[str]:
+    return [t for t in re.split(r"[_.']+", name) if t]
+
+
+def similar_names(name: str, limit: int = 3) -> list[str]:
+    """Real index names near a missing `name`: candidates from its namespace, from names
+    sharing its last component's tokens and from its indexed prefix; ranked by edit distance
+    of the last component (plus a namespace penalty), then shared trailing tokens, then the
+    full name. Empty without an index. Local only."""
+    try:
+        db = _index()
+    except RuntimeError:
+        return []
+    namespace, _, last = name.rpartition(".")
+    found: set[str] = set()
+    if namespace:
+        found |= {
+            r["name"]
+            for r in db.execute(
+                "SELECT name FROM names WHERE name > ? AND name < ? LIMIT 5000",
+                (namespace + ".", namespace + "/"),  # '/' sorts right after '.'
+            )
+        }
+    tokens = _tokens(last)
+    if tokens:
+        query = " OR ".join('"' + t.replace('"', '""') + '"*' for t in tokens)
+        found |= {
+            r["name"]
+            for r in db.execute(
+                "SELECT name FROM decls WHERE decls MATCH ? LIMIT 3000", (f"name : ({query})",)
+            )
+        }
+    prefix = name[: max(3, len(name) * 2 // 3)]
+    found |= {
+        r["name"]
+        for r in db.execute(
+            "SELECT name FROM names WHERE name >= ? AND name < ? LIMIT 2000",
+            (prefix, prefix + "\U0010ffff"),
+        )
+    }
+    found.discard(name)
+
+    def rank(candidate: str) -> tuple[int, int, str]:
+        space, _, tail = candidate.rpartition(".")
+        mine, theirs = tokens[::-1], _tokens(tail)[::-1]
+        shared = len(os.path.commonprefix([mine, theirs]))  # noqa: RUF071 (lists of tokens)
+        return (_edit_distance(last, tail) + (0 if space == namespace else 2), -shared, candidate)
+
+    return sorted(found, key=rank)[:limit]
+
+
+def lookup_index(name: str) -> dict[str, Any] | None:
+    row = (
+        _index()
+        .execute(
+            "SELECT d.* FROM names n JOIN decls d ON d.rowid = n.rowid_ WHERE n.name = ?", (name,)
+        )
+        .fetchone()
+    )
+    return _decl(row) if row is not None else None
 
 
 def _project_decl(row: dict[str, Any]) -> dict[str, Any]:
@@ -113,33 +213,38 @@ def _project_decl(row: dict[str, Any]) -> dict[str, Any]:
         "import": f"use_lemmas=[{row['lemma_id']}]",
         "revision": f"lean:{row['source_sha']}",
         "problem": row["problem"],
+        "lemma_id": row["lemma_id"],
     }
 
 
 @server.tool()
 def search_decls(query: str, limit: int = 20, include_project: bool = True) -> list[dict[str, Any]]:
-    """Full-text search over declaration names and pretty-printed types.
+    """Full-text search over declaration names, pretty-printed types and docstrings.
 
-    Words are prefix-matched and ANDed (`prime dvd mul`). Each hit has its full type, the
-    import that provides it (or `use_lemmas` for project lemmas) and the pinned revision.
+    Words are prefix-matched and ANDed (`prime dvd mul`), weighted name > type > docstring.
+    Each hit has its full type, the import that provides it (or `use_lemmas` for project
+    lemmas), the pinned revision and the start of its docstring. At most `limit` hits.
     """
     words = [w for w in re.split(r"\s+", query.strip()) if w]
     if not words:
         return []
     fts = " ".join('"' + w.replace('"', '""') + '"*' for w in words)
+    weights = "10.0, 0, 0, 1.0, 0, 0.5" if _index_version() >= 2 else "10.0, 0, 0, 1.0, 0"
     rows = (
         _index()
         .execute(
-            "SELECT * FROM decls WHERE decls MATCH ? ORDER BY bm25(decls, 10.0, 0, 0, 1.0, 0)"
-            " LIMIT ?",
+            f"SELECT * FROM decls WHERE decls MATCH ? ORDER BY bm25(decls, {weights}) LIMIT ?",
             (fts, limit),
         )
         .fetchall()
     )
     hits = [_decl(r) for r in rows]
+    if _index_version() < 2:
+        for hit in hits:
+            hit["doc_index"] = "missing: rebuild with `setup-wsl.sh index` for docstring search"
     if include_project:
         hits += [_project_decl(r) for r in board.search_project_decls(query.strip(), limit)]
-    return hits
+    return hits[:limit]
 
 
 @server.tool()
@@ -155,7 +260,11 @@ def decl_info(names: list[str]) -> list[dict[str, Any]]:
             out.append(_decl(row))
             continue
         project = [r for r in board.search_project_decls(name, 50) if r["name"] == name]
-        out.append(_project_decl(project[0]) if project else {"name": name, "found": False})
+        if len(project) > 1:  # the same name proved in several challenges: say which
+            candidates = [_project_decl(r) for r in project]
+            out.append({"name": name, "found": True, "ambiguous": True, "candidates": candidates})
+        else:
+            out.append(_project_decl(project[0]) if project else {"name": name, "found": False})
     return out
 
 
@@ -246,6 +355,40 @@ def _oeis_http(query: str, limit: int) -> list[dict[str, Any]]:
         {"id": f"A{r['number']:06d}", "name": r["name"], "terms": r["data"]}
         for r in (results or [])[:limit]
     ]
+
+
+BFILE_MAX_BYTES = 64 << 20
+
+
+def read_bfile(oeis_id: str) -> dict[str, Any]:
+    """An operator-preloaded OEIS b-file, OEIS_DIR/bfiles/bNNNNNN.txt (internal, local only):
+    {path, sha256, terms: {index: value}} with signed exact integers, indices strictly
+    increasing (gaps kept). Raises FileNotFoundError if it is not cached, ValueError if it
+    is malformed (duplicate, conflicting or unordered indices, non-integer lines)."""
+    if not re.fullmatch(r"A\d{6}", oeis_id):
+        raise ValueError("oeis_id must be A followed by six digits")
+    path = OEIS_DIR / "bfiles" / f"b{oeis_id[1:]}.txt"
+    if not path.is_file():
+        raise FileNotFoundError(f"b-file {path.name} is not cached in {path.parent}")
+    data = path.read_bytes()
+    if len(data) > BFILE_MAX_BYTES:
+        raise ValueError(f"{path.name} is larger than {BFILE_MAX_BYTES} bytes")
+    terms: dict[int, int] = {}
+    last = None
+    for number, raw in enumerate(data.decode("utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2 or not all(re.fullmatch(r"-?\d+", p) for p in parts[:2]):
+            raise ValueError(f"{path.name}:{number}: expected `index value`")
+        index, value = int(parts[0]), int(parts[1])
+        if index in terms:
+            raise ValueError(f"{path.name}:{number}: index {index} repeated")
+        if last is not None and index < last:
+            raise ValueError(f"{path.name}:{number}: index {index} out of order")
+        terms[index], last = value, index
+    return {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "terms": terms}
 
 
 @server.tool()
