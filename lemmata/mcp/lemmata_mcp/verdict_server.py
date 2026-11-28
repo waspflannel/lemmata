@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -106,6 +107,10 @@ def connect() -> sqlite3.Connection:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
+    # I.11: lemma-library modules a challenge imports, {module: digest}; NULL for all others.
+    if "library" not in {r["name"] for r in db.execute("PRAGMA table_info(challenges)")}:
+        with contextlib.suppress(sqlite3.OperationalError):  # another connection added it
+            db.execute("ALTER TABLE challenges ADD COLUMN library TEXT")
     return db
 
 
@@ -116,6 +121,7 @@ def _challenge(challenge_id: str) -> dict[str, Any]:
     c = dict(row)
     c["imports"] = json.loads(c["imports"])
     c["variables"] = json.loads(c["variables"]) if c["variables"] else None
+    c["library"] = json.loads(c["library"]) if c.get("library") else {}
     return c
 
 
@@ -147,9 +153,11 @@ def _pair_prefix(first: dict[str, Any], second: dict[str, Any]) -> str:
 # --- comparator ---------------------------------------------------------------------------
 
 
-def _project(label: str) -> Path:
+def _project(label: str, library: dict[str, str] | None = None) -> Path:
     """Fresh Lake project that reuses the read-only verification Mathlib via a symlink, so a
-    submission is never compiled where an earlier (possibly adversarial) one was."""
+    submission is never compiled where an earlier (possibly adversarial) one was. Lemma-library
+    imports ({module: digest}) get their exact checked, digest-verified sources copied in as
+    the `LemmataLibrary` lib, built from source there; no other olean is ever imported."""
     directory = STATE / "verdicts" / label / uuid.uuid4().hex[:12]
     (directory / ".lake").mkdir(parents=True)
     (directory / ".lake" / "packages").symlink_to(VERIFY_PROJECT / ".lake" / "packages")
@@ -157,18 +165,27 @@ def _project(label: str) -> Path:
         shutil.copy(VERIFY_PROJECT / name, directory / name)
     lakefile = (VERIFY_PROJECT / "lakefile.toml").read_text()
     lakefile += '\n[[lean_lib]]\nname = "Challenge"\n\n[[lean_lib]]\nname = "Solution"\n'
+    if library:
+        from .lemma_library import materialize
+
+        materialize(directory, library)
+        lakefile += '\n[[lean_lib]]\nname = "LemmataLibrary"\n'
     (directory / "lakefile.toml").write_text(lakefile)
     return directory
 
 
 def _comparator(
-    challenge_src: str, solution_src: str, theorems: list[str], label: str
+    challenge_src: str,
+    solution_src: str,
+    theorems: list[str],
+    label: str,
+    library: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     needed = {name: tool_path(name) for name in ("comparator", "landrun", "lean4export")}
     missing = [name for name, path in needed.items() if path is None]
     if missing:
         return {"passed": False, "reason": f"missing {missing}; run setup-wsl.sh"}
-    directory = _project(label)
+    directory = _project(label, library)
     (directory / "Challenge.lean").write_text(challenge_src)
     (directory / "Solution.lean").write_text(solution_src)
     (directory / "config.json").write_text(
@@ -322,13 +339,15 @@ def freeze_statement(
     variables: list[dict[str, Any]] | None = None,
     require_equivalence: bool = False,
     second_of: str | None = None,
+    library: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Freeze a challenge (operator only: keep this out of worker allowlists).
 
     claim: a Lean Prop, e.g. `∀ n : ℕ, 0 < n → n ^ 2 ≥ n`; preamble: Lean definitions it uses.
     predicate/variables: exact Python `hypotheses(**v)` / `conclusion(**v)` over typed
     variables (int, nat, pos, rat, bool, list[int], list[list[int]], graph6), used to replay
-    witnesses.
+    witnesses. Imports may name lemma-library modules (`LemmataLibrary.<NAME>`): their
+    digests (`library`, default: the current install) become part of the challenge identity.
     """
     return _freeze(
         title,
@@ -340,6 +359,7 @@ def freeze_statement(
         variables,
         require_equivalence,
         second_of,
+        library=library,
     )
 
 
@@ -355,6 +375,25 @@ def freeze_lts(
     )
 
 
+def _library_pins(imports: list[str], given: dict[str, str] | None) -> dict[str, str]:
+    """{module: digest} for the LemmataLibrary imports of a spec: the given digests, else the
+    lemma library's current one for each name. Every digest is re-verified now."""
+    from .lemma_library import _index, load, pin
+
+    modules = [m for m in imports if m.startswith("LemmataLibrary.")]
+    if set(given or {}) - set(modules):
+        raise ValueError("library digests given for modules the spec does not import")
+    pins = {}
+    for module in modules:
+        digest = (given or {}).get(module) or _index().get(pin(), {}).get(module)
+        if not digest:
+            raise ValueError(f"no installed lemma-library module {module} on this pin")
+        if load(digest)["module"] != module:
+            raise ValueError(f"digest {digest[:12]}… is not {module}")
+        pins[module] = digest
+    return pins
+
+
 def _freeze(
     title: str,
     claim: str,
@@ -367,6 +406,7 @@ def _freeze(
     second_of: str | None = None,
     *,
     lts_brief: tuple[str, str, str] | None = None,
+    library: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     c = {
         "title": title,
@@ -385,10 +425,13 @@ def _freeze(
             raise ValueError("a predicate needs its variables")
     if second_of:
         _challenge(second_of)
-    canonical = json.dumps(
-        {k: c[k] for k in ("imports", "preamble", "claim", "predicate", "variables", "second_of")},
-        sort_keys=True,
-    )
+    library = _library_pins(c["imports"], library)
+    identity = {
+        k: c[k] for k in ("imports", "preamble", "claim", "predicate", "variables", "second_of")
+    }
+    if library:  # pinned in the identity; specs without library imports keep their old ids
+        identity["library"] = library
+    canonical = json.dumps(identity, sort_keys=True)
     challenge_id = sha256(canonical)[:16]
     if lts_brief is not None:
         if not tool_path("landrun"):
@@ -401,12 +444,20 @@ def _freeze(
             for p in manifest["packages"]
         ):
             raise RuntimeError("verification project needs the pinned Mathlib; run setup-wsl.sh")
-    directory = _project(f"freeze-{challenge_id}")
+    directory = _project(f"freeze-{challenge_id}", library)
     try:
         (directory / "Challenge.lean").write_text(_challenge_file(c))
         cmd = ["lake", "env", "lean", "Challenge.lean"]
         env = base_env()
         timeout = 900
+        if library:  # the frozen exports are built from their checked source first
+            code, out, err = run(["lake", "build", *library], timeout=900, cwd=directory, env=env)
+            if code != 0:
+                return {
+                    "frozen": False,
+                    "reason": "library modules do not build",
+                    "output": (out + err)[-3000:],
+                }
         if lts_brief is not None:
             cmd = [
                 "systemd-run",
@@ -448,8 +499,9 @@ def _freeze(
     with closing(connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         inserted = db.execute(
-            "INSERT INTO challenges VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO challenges (id, title, informal, imports, preamble, claim, predicate,"
+            " variables, require_equivalence, second_of, created_at, library)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
             (
                 challenge_id,
                 title,
@@ -462,6 +514,7 @@ def _freeze(
                 c["require_equivalence"],
                 second_of,
                 time.time(),
+                json.dumps(library) if library else None,
             ),
         ).rowcount
         if lts_brief is not None:
@@ -597,7 +650,13 @@ def check_equivalence(challenge_id: str, second_id: str, proof: str) -> dict[str
         return {"passed": False, "reason": reason, "lean_prefix": prefix}
     challenge_src = prefix + "\ntheorem claim_equiv : F1.Claim ↔ F2.Claim := sorry\n"
     solution_src = _imports(first, second, solution=True) + pair + "\n" + proof
-    result = _comparator(challenge_src, solution_src, ["claim_equiv"], f"equiv-{challenge_id}")
+    result = _comparator(
+        challenge_src,
+        solution_src,
+        ["claim_equiv"],
+        f"equiv-{challenge_id}",
+        {**first["library"], **second["library"]},
+    )
     if result["passed"]:
         connect().execute(
             "INSERT INTO equivalences (challenge_id, second_id, proof_sha, log, checked_at)"
@@ -690,10 +749,16 @@ def submit_verdict(
             reason = "this challenge needs a checked second-formalization equivalence first"
         elif scan := scan_certificate(proof):
             reason = scan
+        elif embedded := [
+            m for m in c["library"] if re.search(rf"(?m)^namespace {re.escape(m)}\b", proof)
+        ]:
+            reason = (
+                f"the challenge imports {embedded[0]}: use the import, not a copy of its source"
+            )
         else:
             prefix = _imports(c, solution=True) + _prefix(c)
             details = _comparator(
-                _challenge_file(c), prefix + "\n" + proof, [theorem], challenge_id
+                _challenge_file(c), prefix + "\n" + proof, [theorem], challenge_id, c["library"]
             )
             accepted, log = details["passed"], details.get("log")
             reason = (

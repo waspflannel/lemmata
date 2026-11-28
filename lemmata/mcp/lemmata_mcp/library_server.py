@@ -244,7 +244,24 @@ def search_decls(query: str, limit: int = 20, include_project: bool = True) -> l
             hit["doc_index"] = "missing: rebuild with `setup-wsl.sh index` for docstring search"
     if include_project:
         hits += [_project_decl(r) for r in board.search_project_decls(query.strip(), limit)]
+        hits += _library_decls(
+            lambda d: all(w.lower() in f"{d['name']} {d['type']}".lower() for w in words)
+        )
     return hits[:limit]
+
+
+def _library_decls(keep: Any) -> list[dict[str, Any]]:
+    """Declarations of installed lemma-library modules (I.11): module, digest, pin, import."""
+    from .lemma_library import search
+
+    out = []
+    for m in search(None):
+        for d in m["declarations"]:
+            if keep(d):
+                out.append({**d, "kind": "theorem", "import": m["import"], "module": m["module"],
+                            "sha256": m["sha256"], "pin": m["pin"],
+                            "current_pin": m["current_pin"]})  # fmt: skip
+    return out
 
 
 @server.tool()
@@ -260,6 +277,9 @@ def decl_info(names: list[str]) -> list[dict[str, Any]]:
             out.append(_decl(row))
             continue
         project = [r for r in board.search_project_decls(name, 50) if r["name"] == name]
+        if not project and (lib := _library_decls(lambda d, name=name: d["name"] == name)):
+            out.append(lib[0])
+            continue
         if len(project) > 1:  # the same name proved in several challenges: say which
             candidates = [_project_decl(r) for r in project]
             out.append({"name": name, "found": True, "ambiguous": True, "candidates": candidates})

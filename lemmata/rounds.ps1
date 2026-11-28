@@ -60,6 +60,7 @@ param(
     [ValidateRange(1, 6000)][int]$RoundTargetMinutes = 25,
     [ValidateRange(1, 10000)][int]$StallCalls = 12,
     [switch]$Brief,
+    [string]$AttemptId,
     [string]$Model = 'gpt-6.2-astra',
     [string]$Effort = 'max',
     [string]$OutDir = (Join-Path $env:USERPROFILE 'lemmata-run'),
@@ -83,6 +84,8 @@ foreach ($pair in @(@('Challenge', $Challenge), @('Name', $Name), @('Model', $Mo
 $idPattern = '^[0-9a-fA-F-]{36}$'
 if ($Fork -and $Fork -notmatch $idPattern) { throw '-Fork must be a thread id (uuid)' }
 if ($Fork -and $Fresh) { throw 'Use -Fork or -Fresh, not both' }
+if ($AttemptId -and $AttemptId -notmatch $idPattern) { throw '-AttemptId must be a uuid' }
+$reservedAttempt = $AttemptId
 foreach ($file in @($PromptTemplate, $FirstPrompt)) {
     if ($file -and -not (Test-Path -LiteralPath $file)) { throw "No such file: $file" }
 }
@@ -304,7 +307,10 @@ while (-not $status) {
     $log = "$base.log"
     $timings = "$base-timings.jsonl"
     $lastMessage = "$base-last-message.txt"
-    $attemptId = [guid]::NewGuid().ToString()
+    # A campaign reserves the first attempt's id before launching; retries get new ones.
+    # (PowerShell names are case-insensitive: $reservedAttempt keeps the -AttemptId value.)
+    $attemptId = if ($reservedAttempt) { $reservedAttempt } else { [guid]::NewGuid().ToString() }
+    $reservedAttempt = $null
     $sessionMode = if ($forkFrom) { 'fork' } else { 'fresh' }
 
     $begin = if (-not $DryRun) { Get-Snapshot $round 'begin' $forkFrom }

@@ -270,6 +270,11 @@ def main(argv: list[str]) -> None:
     from . import lts_pipeline
 
     lts_pipeline.add_parsers(commands)
+    if argv[:1] == ["decide"]:  # #12 decision gate over the H journals (I.12)
+        from .lts_target import main as decide_main
+
+        decide_main(argv[1:])
+        return
     args = parser.parse_args(argv)
     if args.command in ("port", "check", "submit"):  # local pipeline: no catalog request
         if not PROBLEM_ID.fullmatch(args.id):

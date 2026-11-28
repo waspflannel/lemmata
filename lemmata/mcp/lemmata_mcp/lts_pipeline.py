@@ -363,6 +363,14 @@ def build_port(skeleton: str, entry: dict[str, Any], sel: dict[str, Any]) -> tup
     polarity = "proof" if sel["verdict"] == "PROVED" else "disproof"
     parts = transplant(sel["proof"], sel["prefix"], polarity)
     pieces = ["\n".join(header).rstrip("\n"), ATTRIBUTION, ""]
+    for module, digest in sorted((sel["challenge"].get("library") or {}).items()):
+        # OMA has no LemmataLibrary module: expand its exact checked source (I.11).
+        from .lemma_library import load
+
+        pieces += [
+            f"-- {module} ({digest[:12]}…) from the lemmata lemma library",
+            load(digest)["body"],
+        ]
     if parts["uses_claim"]:
         pieces += [claim_helper(sel["challenge"])]
     if parts["helpers"]:
