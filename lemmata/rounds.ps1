@@ -8,8 +8,21 @@ Each round is one `codex exec --profile lemmata` run that forks the previous rou
   <Name>-r<N>-prompt.txt        the round prompt (UTF-8, no BOM)
   <Name>-r<N>-launch.cmd        the exact cmd launch, rerunnable by hand
   <Name>-r<N>.log               codex JSONL output
+  <Name>-r<N>-timings.jsonl     runner-observed clocks of each MCP tool call (ids only)
   <Name>-r<N>-last-message.txt  the final agent message
-and appends one record per round to <Name>-run.jsonl. Runner messages go to <Name>-runner.log.
+and appends one record per attempt to <Name>-run.jsonl (schema_version 2: tool-call stats,
+error classes, Lean/busy/unobserved seconds and token usage from `lemmata-mcp telemetry`).
+Runner messages go to <Name>-runner.log.
+
+Round length: -RoundTargetMinutes (default 25) is a soft target stated in the prompt; a
+healthy round is never killed for crossing it. -RoundCapHours (default 0.5) is the hard cap
+that kills the round. After each round `goals record-attempt` records attributable failed
+attempts as dead ends and, after -StallCalls calls without a goal-tree transition, a stall
+that the next prompt turns into a request for a parameter-uniform lemma.
+
+-Brief makes every prompt the compact handoff (`goals prompt --brief`, at most 8 KiB);
+-Fresh starts each round in a new session. -Resume keeps the run's earlier -Fresh/-Brief
+choice unless the switch is given again (the override is logged).
 
 Stop rules: an accepted PROVED/DISPROVED (verdict), -NoProgressRounds consecutive rounds without
 goal-tree progress (no-progress), -MaxRounds (max-rounds), -TimeCapHours (time-cap), or the same
@@ -43,7 +56,10 @@ param(
     [ValidateRange(1, 1000)][int]$MaxRounds = 10,
     [ValidateRange(0, 1000)][int]$NoProgressRounds = 2,
     [ValidateRange(0.01, 1000)][double]$TimeCapHours = 12,
-    [ValidateRange(0.01, 1000)][double]$RoundCapHours = 4,
+    [ValidateRange(0.01, 1000)][double]$RoundCapHours = 0.5,
+    [ValidateRange(1, 6000)][int]$RoundTargetMinutes = 25,
+    [ValidateRange(1, 10000)][int]$StallCalls = 12,
+    [switch]$Brief,
     [string]$Model = 'gpt-6.2-astra',
     [string]$Effort = 'max',
     [string]$OutDir = (Join-Path $env:USERPROFILE 'lemmata-run'),
@@ -127,6 +143,18 @@ function Get-Snapshot([int]$N, [string]$Phase, [string]$Thread) {
     try { $line | ConvertFrom-Json } catch { $null }
 }
 
+. (Join-Path $PSScriptRoot 'launch.ps1')
+
+# Run files as WSL paths, for lemmata-mcp arguments.
+$outWsl = (& wsl.exe -d $distro --exec wslpath -a $OutDir | Select-Object -First 1)
+
+function Get-Json([string[]]$McpArgs) {
+    $out = Invoke-Mcp $McpArgs
+    $line = if ($out) { $out | Where-Object { $_.Trim() } | Select-Object -Last 1 }
+    if (-not $line) { return $null }
+    try { $line | ConvertFrom-Json } catch { $null }
+}
+
 $templateWsl = $null
 if ($PromptTemplate) {
     $templateWsl = (& wsl.exe -d $distro --exec wslpath -a ((Resolve-Path -LiteralPath $PromptTemplate).Path) | Select-Object -First 1)
@@ -141,14 +169,18 @@ End with `submit_verdict` (UNRESOLVED citing lemma ids, or PROVED/DISPROVED with
 '@
 
 function Get-RoundPrompt([int]$N) {
-    if ($N -eq 1 -and $FirstPrompt) { return [IO.File]::ReadAllText((Resolve-Path -LiteralPath $FirstPrompt).Path) }
+    $target = "`n`nTime: aim to finish this round within $RoundTargetMinutes minutes (soft target)." +
+        " The hard cap is $([Math]::Round($RoundCapHours * 60)) minutes; record what you established" +
+        " (lemmas, dead ends) before then.`n"
+    if ($N -eq 1 -and $FirstPrompt) { return [IO.File]::ReadAllText((Resolve-Path -LiteralPath $FirstPrompt).Path) + $target }
     $goalArgs = @('prompt', $Challenge, '--round', "$N")
     if ($templateWsl) { $goalArgs += @('--template', $templateWsl) }
+    if ($Brief) { $goalArgs += '--brief' }
     $out = Invoke-Goals $goalArgs
-    if ($null -ne $out) { return ($out -join "`n") }
+    if ($null -ne $out) { return ($out -join "`n") + $target }
     Write-Log "goals prompt unavailable; using the built-in round prompt"
     $text = if ($PromptTemplate) { [IO.File]::ReadAllText((Resolve-Path -LiteralPath $PromptTemplate).Path) } else { $fallbackPrompt }
-    $text.Replace('{problem}', $Challenge).Replace('{round}', "$N")
+    $text.Replace('{problem}', $Challenge).Replace('{round}', "$N") + $target
 }
 
 # --- Round log parsing ---------------------------------------------------------------
@@ -198,33 +230,7 @@ function Write-LaunchCmd([string]$Path, [string]$Marker, [string]$PromptFile, [s
     $lines
 }
 
-# Runs a launch file for at most $Ms milliseconds; returns @{ exit; killed }.
-function Invoke-Launch([string]$Launch, [string]$Log, [double]$Ms) {
-    $proc = Start-Process cmd.exe -ArgumentList '/c', "`"$Launch`"" -PassThru -NoNewWindow
-    $null = $proc.Handle  # PS 5.1 needs the handle cached for ExitCode
-    $killed = $false
-    try {
-        # Short slices so Ctrl+C can interrupt the wait.
-        $end = (Get-Date).AddMilliseconds($Ms)
-        while (-not $proc.WaitForExit(2000)) {
-            if ((Get-Date) -ge $end) {
-                & taskkill.exe /PID $proc.Id /T /F | Out-Null
-                $proc.WaitForExit()
-                $killed = $true
-                break
-            }
-        }
-    } finally {
-        # Ctrl+C or an error in the runner must not leave codex running.
-        if (-not $proc.HasExited) { & taskkill.exe /PID $proc.Id /T /F | Out-Null }
-    }
-    # Killed MCP children (wsl.exe) hold the inherited log handle for a few seconds.
-    for ($i = 0; $i -lt 30; $i++) {
-        try { [IO.File]::Open($Log, 'OpenOrCreate', 'ReadWrite', 'None').Dispose(); break } catch { Start-Sleep 1 }
-    }
-    if ($killed) { [IO.File]::AppendAllText($Log, "ROUND_KILLED $((Get-Date).ToString('o'))`r`n", $utf8) }
-    @{ exit = $proc.ExitCode; killed = $killed }
-}
+# Invoke-Launch (deadline, process-tree kill, live tool-call timings) lives in launch.ps1.
 
 # --- Webhook (never prints the key or headers) -------------------------------------
 function Send-Webhook([string]$ThreadId, [string]$Status) {
@@ -261,6 +267,18 @@ if ($Resume) {
         if ($r.snapshot -and $r.snapshot.progress -eq $false) { $noProgress++ }
         elseif ($r.snapshot -and $r.snapshot.progress -eq $true) { $noProgress = 0 }
     }
+    # The run's session mode: remembered from its last record unless given again.
+    $mode = $records | Where-Object { $_.session_mode } | Select-Object -Last 1
+    if ($mode) {
+        $wasFresh = $mode.session_mode -eq 'fresh'
+        $wasBrief = $mode.brief -eq $true
+        if ($PSBoundParameters.ContainsKey('Fresh') -and [bool]$Fresh -ne $wasFresh) {
+            Write-Log "resume override: -Fresh:$([bool]$Fresh) (run was $($mode.session_mode))"
+        } else { $Fresh = [switch]$wasFresh }
+        if ($PSBoundParameters.ContainsKey('Brief') -and [bool]$Brief -ne $wasBrief) {
+            Write-Log "resume override: -Brief:$([bool]$Brief) (run was brief=$wasBrief)"
+        } else { $Brief = [switch]$wasBrief }
+    }
     Write-Log "resuming at round $round from thread $forkFrom ($noProgress no-progress rounds so far)"
 }
 $lastThread = $forkFrom  # the Learn step forks the newest thread, also in -Fresh mode
@@ -271,7 +289,7 @@ $deadline = (Get-Date).AddHours($TimeCapHours)
 $failures = 0
 $status = $null
 $lastRound = 0
-Write-Log "run $Name on $Challenge (max $MaxRounds rounds, no-progress $NoProgressRounds, cap ${TimeCapHours}h, round cap ${RoundCapHours}h, $(if ($Fresh) { 'fresh' } else { 'fork' }) mode)"
+Write-Log "run $Name on $Challenge (max $MaxRounds rounds, no-progress $NoProgressRounds, cap ${TimeCapHours}h, round target ${RoundTargetMinutes}m, round cap ${RoundCapHours}h, stall $StallCalls calls, $(if ($Fresh) { 'fresh' } else { 'fork' }) mode$(if ($Brief) { ', brief' }))"
 
 while (-not $status) {
     if ($round -gt $MaxRounds) { $status = 'max-rounds'; break }
@@ -284,15 +302,20 @@ while (-not $status) {
     $promptFile = "$base-prompt.txt"
     $launch = "$base-launch.cmd"
     $log = "$base.log"
+    $timings = "$base-timings.jsonl"
     $lastMessage = "$base-last-message.txt"
+    $attemptId = [guid]::NewGuid().ToString()
+    $sessionMode = if ($forkFrom) { 'fork' } else { 'fresh' }
 
     $begin = if (-not $DryRun) { Get-Snapshot $round 'begin' $forkFrom }
     if ($begin -and $begin.verdict -and $begin.verdict.accepted -and $begin.verdict.verdict -in 'PROVED', 'DISPROVED') {
         Write-Log "already accepted $($begin.verdict.verdict) before round ${round}: $($begin.verdict.reason)"
         $status = 'verdict'; break
     }
-    [IO.File]::WriteAllText($promptFile, (Get-RoundPrompt $round), $utf8)
-    $cmdLines = Write-LaunchCmd $launch "ROUND_LAUNCH r$round" $promptFile $lastMessage $log $forkFrom
+    $promptText = Get-RoundPrompt $round
+    [IO.File]::WriteAllText($promptFile, $promptText, $utf8)
+    $promptBytes = $utf8.GetByteCount($promptText)
+    $cmdLines = Write-LaunchCmd $launch "ROUND_LAUNCH r$round ATTEMPT=$attemptId MODE=$sessionMode" $promptFile $lastMessage $log $forkFrom
 
     $lastRound = $round
     if ($DryRun) {
@@ -305,7 +328,7 @@ while (-not $status) {
 
     $started = Get-Date
     Write-Log "round $round start$(if ($forkFrom) { " (fork $forkFrom)" } else { ' (new session)' }), cap $([Math]::Round($roundMs / 3600000, 2))h"
-    $run = Invoke-Launch $launch $log $roundMs
+    $run = Invoke-Launch $launch $log $roundMs $timings $attemptId
     $killed = $run.killed
     if ($killed) { Write-Log "ROUND_KILLED round $round after the time cap" }
     $exitCode = $run.exit
@@ -314,16 +337,32 @@ while (-not $status) {
     $snapshot = Get-Snapshot $round 'end' $parsed.thread
     $verdict = if ($snapshot -and $snapshot.verdict) { $snapshot.verdict } else { $parsed.verdict }
     $failed = -not $killed -and $exitCode -ne 0 -and -not $parsed.completed
+    # Telemetry and attempt ingestion are observations: a failure here never stops the run.
+    $logWsl = "$outWsl/$Name-r$round.log"
+    $timingsWsl = "$outWsl/$Name-r$round-timings.jsonl"
+    $tele = Get-Json @('telemetry', $logWsl, '--timings', $timingsWsl, '--stall-calls', "$StallCalls")
+    $ingest = Get-Json @('goals', 'record-attempt', $Challenge, '--round', "$round", '--log', $logWsl,
+        '--attempt-id', $attemptId, '--timings', $timingsWsl, '--stall-calls', "$StallCalls")
+    if (-not $tele) { Write-Log 'telemetry unavailable for this round' }
 
     $record = [ordered]@{
-        round = $round; thread_id = $parsed.thread; fork_from = $forkFrom; exit_code = $exitCode
+        schema_version = 2; round = $round; challenge_id = $Challenge; attempt_id = $attemptId
+        attempt = if ($tele) { $tele.attempt } else { $null }
+        session_mode = $sessionMode; brief = [bool]$Brief; prompt_bytes = $promptBytes
+        thread_id = $parsed.thread; fork_from = $forkFrom; exit_code = $exitCode
         killed = $killed; turn_completed = $parsed.completed; failed = $failed
         started = $started.ToString('o'); ended = (Get-Date).ToString('o')
+        round_target_minutes = $RoundTargetMinutes; round_cap_minutes = [Math]::Round($roundMs / 60000, 2)
+        cutoff = if ($killed) { 'hard-cap' } else { 'exit' }; launch_elapsed_ms = $run.elapsed_ms
+        over_target = $run.elapsed_ms -gt $RoundTargetMinutes * 60000
+        stats = if ($tele) { $tele.stats } else { $null }
+        tokens = if ($tele) { $tele.tokens } else { $null }
+        ingest = $ingest
         snapshot = $snapshot; log_verdict = $parsed.verdict
     }
-    [IO.File]::AppendAllText($runJsonl, (ConvertTo-Json $record -Depth 8 -Compress) + "`n", $utf8)
+    [IO.File]::AppendAllText($runJsonl, (ConvertTo-Json $record -Depth 10 -Compress) + "`n", $utf8)
     $progress = if ($snapshot) { $snapshot.progress } else { $null }
-    Write-Log "round $round end: exit $exitCode, killed $killed, turn.completed $($parsed.completed), thread $($parsed.thread), progress $(if ($null -eq $progress) { 'unknown' } else { $progress })"
+    Write-Log "round $round end: exit $exitCode, killed $killed, turn.completed $($parsed.completed), thread $($parsed.thread), progress $(if ($null -eq $progress) { 'unknown' } else { $progress })$(if ($ingest -and $ingest.stalled) { ", stalled after $($ingest.calls_since_progress) calls" })"
 
     # An accepted verdict wins over a failed exit.
     if ($verdict -and $verdict.accepted -and $verdict.verdict -in 'PROVED', 'DISPROVED') {
@@ -365,8 +404,8 @@ function Invoke-Learn([string]$Thread) {
     if ($null -eq $text) { Write-Log 'goals prompt --learn unavailable; Learn page skipped'; return }
     [IO.File]::WriteAllText($promptFile, ($text -join "`n"), $utf8)
     $cmdLines = Write-LaunchCmd $launch 'LEARN_LAUNCH' $promptFile $md $log $Thread
-    $outWsl = (& wsl.exe -d $distro --exec wslpath -a $OutDir | Select-Object -First 1)
     $learnArgs = @('learn', $Challenge, '--out', "$outWsl/$Name-learn.html")
+    if (Test-Path -LiteralPath $runJsonl) { $learnArgs += @('--run-jsonl', "$outWsl/$Name-run.jsonl") }
     if ($DryRun) {
         Write-Log "dry run: learn prompt $promptFile"
         Write-Log "dry run: learn launch $launch$(if (-not $Thread) { ' (no thread to fork: new session)' })"

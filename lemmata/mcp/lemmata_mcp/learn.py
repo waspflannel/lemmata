@@ -1,5 +1,6 @@
-"""`lemmata-mcp learn <challenge> [--explanation FILE] --out FILE`: one self-contained HTML
-Learn page (statement, verdict, explanation, goal tree with Lean sources). Operator side.
+"""`lemmata-mcp learn <challenge> [--explanation FILE] [--run-jsonl FILE] --out FILE`: one
+self-contained HTML Learn page (statement, verdict, explanation, goal tree with Lean sources,
+and with --run-jsonl a per-round table of the runner's telemetry). Operator side.
 
 KaTeX (fonts included) and marked are fetched once from cdnjs at pinned versions, checked
 against pinned sha256 digests, cached under ~/.lemmata/state/learn-vendor and inlined, so the
@@ -13,6 +14,7 @@ import argparse
 import base64
 import hashlib
 import html
+import json
 import os
 import re
 import sys
@@ -194,6 +196,104 @@ def _goal(node: dict[str, Any], full: dict[int, str], depth: int = 0) -> str:
     return "\n".join(parts)
 
 
+# --- rounds table (F.2) ---------------------------------------------------------------------
+
+# Automation tools whose use the table counts, unused ones included.
+AUTOMATION = ("lean.portfolio", "lean.repair", "lean.step", "lean.batch_check", "lean_lsp.*")
+NA = '<span class="na">unavailable</span>'
+
+
+def _num(value: Any, digits: int = 0) -> str:
+    if value is None:
+        return NA
+    if isinstance(value, float):
+        return html.escape(f"{value:,.{digits}f}")
+    return html.escape(f"{value:,}" if isinstance(value, int) else str(value))
+
+
+def rounds_table(path: Path, problem: str) -> str:
+    """One escaped row per round attempt of `problem` from a runner run.jsonl. Final records,
+    other challenges' records and malformed lines are skipped; fields an older runner did not
+    write show as unavailable."""
+    rows = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or "final" in rec or not isinstance(rec.get("round"), int):
+            continue
+        if rec.get("challenge_id") not in (None, problem):
+            continue
+        rows.append(rec)
+    if not rows:
+        return '<p class="empty">No round records for this challenge.</p>'
+    attempts: dict[int, int] = {}
+    body = []
+    for rec in rows:
+        attempts[rec["round"]] = attempts.get(rec["round"], 0) + 1
+        stats = rec.get("stats") if isinstance(rec.get("stats"), dict) else {}
+        tokens = rec.get("tokens") if isinstance(rec.get("tokens"), dict) else {}
+        by_tool = (
+            stats.get("calls_by_tool") if isinstance(stats.get("calls_by_tool"), dict) else None
+        )
+        calls = sum(v.get("completed", 0) for v in by_tool.values()) if by_tool else None
+        errors = stats.get("error_classes")
+        error_text = (
+            ", ".join(f"{html.escape(str(k))} {html.escape(str(v))}" for k, v in errors.items())
+            or "none"
+            if isinstance(errors, dict)
+            else NA
+        )
+        if by_tool is None:
+            auto = NA
+        else:
+            counts = []
+            for tool in AUTOMATION:
+                if tool.endswith(".*"):
+                    n = sum(
+                        v.get("started", 0) for k, v in by_tool.items() if k.startswith(tool[:-1])
+                    )
+                else:
+                    n = by_tool.get(tool, {}).get("started", 0)
+                label = "lean_lsp" if tool == "lean_lsp.*" else tool.split(".", 1)[-1]
+                counts.append(f"{html.escape(label)} {n}")
+            auto = " · ".join(counts)
+        stall = stats.get("stall") if isinstance(stats.get("stall"), dict) else {}
+        snapshot = rec.get("snapshot") if isinstance(rec.get("snapshot"), dict) else {}
+        progress = snapshot.get("progress")
+        cells = [
+            _num(rec["round"]),
+            _num(attempts[rec["round"]]),
+            html.escape(str(rec.get("session_mode") or "")) or NA,
+            _num(calls),
+            error_text,
+            _num(stats.get("lean_tool_seconds"), 1),
+            _num(stats.get("wall_seconds"), 0),
+            _num(stats.get("unobserved_seconds"), 0),
+            _num(tokens.get("input_tokens")),
+            _num(tokens.get("cached_input_tokens")),
+            _num(tokens.get("output_tokens")),
+            NA if progress is None else ("yes" if progress else "no"),
+            NA if not stall else ("stalled" if stall.get("stalled") else "no"),
+            auto,
+        ]
+        body.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
+    head = [
+        "Round", "Attempt", "Session", "Calls", "Errors", "Lean s", "Wall s", "Unobserved s",
+        "Input tok", "Cached tok", "Output tok", "Progress", "Stall", "Automation calls",
+    ]  # fmt: skip
+    return (
+        '<div class="rounds-wrap"><table class="rounds"><thead><tr>'
+        + "".join(f"<th>{h}</th>" for h in head)
+        + "</tr></thead><tbody>"
+        + "".join(body)
+        + "</tbody></table></div>"
+        '<p class="cite">Times are runner-observed (sampled every 100 ms); unobserved time '
+        "includes model generation, scheduling and I/O and is not pure model time.</p>"
+    )
+
+
 # --- page ---------------------------------------------------------------------------------
 
 
@@ -213,7 +313,7 @@ def _verdict(problem: str) -> str:
     return f'<p class="verdict {kind}"><b>{label}</b> {word}; {reason}. <span>∎</span></p>'
 
 
-def render(problem: str, explanation: str | None) -> str:
+def render(problem: str, explanation: str | None, run_jsonl: Path | None = None) -> str:
     c = verdict_server._challenge(problem)
     tree = board.goal_tree(problem)
     with closing(board.connect()) as db:
@@ -263,6 +363,12 @@ def render(problem: str, explanation: str | None) -> str:
         "problem": html.escape(problem),
         "generated": time.strftime("%Y-%m-%d %H:%M"),
         "assets": _assets(),
+        "rounds": (
+            '<section aria-labelledby="h-rounds"><h2 id="h-rounds"><span class="num">3</span>'
+            f"Rounds</h2>{rounds_table(run_jsonl, problem)}</section>"
+            if run_jsonl
+            else ""
+        ),
     }
     # One pass, so substituted text containing `{{...}}` is never expanded again.
     return re.sub(r"\{\{(\w+)\}\}", lambda m: fields[m[1]], template)
@@ -273,10 +379,11 @@ def main(argv: list[str]) -> None:
     parser.add_argument("problem", help="challenge id")
     parser.add_argument("--explanation", type=Path, help="Markdown explanation (UTF-8)")
     parser.add_argument("--out", type=Path, required=True, help="HTML file to write")
+    parser.add_argument("--run-jsonl", type=Path, help="the round runner's <Name>-run.jsonl")
     args = parser.parse_args(argv)
     try:
         text = args.explanation.read_text(encoding="utf-8") if args.explanation else None
-        page = render(args.problem, text and text.strip())
+        page = render(args.problem, text and text.strip(), args.run_jsonl)
     except (ValueError, OSError) as e:
         sys.exit(f"lemmata-mcp learn: {e}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
