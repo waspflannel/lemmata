@@ -147,7 +147,9 @@ def freeze_fixture(
     cid = sha256(canonical)[:16]
     db = verdict_server.connect()
     db.execute(
-        "INSERT OR IGNORE INTO challenges VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)",
+        "INSERT OR IGNORE INTO challenges (id, title, informal, imports, preamble, claim,"
+        " predicate, variables, require_equivalence, second_of, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)",
         (
             cid,
             title,

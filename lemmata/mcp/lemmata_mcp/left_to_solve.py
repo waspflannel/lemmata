@@ -267,7 +267,15 @@ def main(argv: list[str]) -> None:
         ("import", "import a problem into local challenge state"),
     ):
         commands.add_parser(command, help=help_text).add_argument("id")
+    from . import lts_pipeline
+
+    lts_pipeline.add_parsers(commands)
     args = parser.parse_args(argv)
+    if args.command in ("port", "check", "submit"):  # local pipeline: no catalog request
+        if not PROBLEM_ID.fullmatch(args.id):
+            sys.exit("lts: invalid problem ID")
+        lts_pipeline.run_command(args)
+        return
 
     try:
         if args.command == "search":
