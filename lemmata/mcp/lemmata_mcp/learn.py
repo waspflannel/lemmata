@@ -1,6 +1,7 @@
 """`lemmata-mcp learn <challenge> [--explanation FILE] [--run-jsonl FILE] --out FILE`: one
 self-contained HTML Learn page (statement, verdict, explanation, goal tree with Lean sources,
-and with --run-jsonl a per-round table of the runner's telemetry). Operator side.
+Story Mode attempts when there are any, and with --run-jsonl a per-round table of the
+runner's telemetry). Operator side.
 
 KaTeX (fonts included) and marked are fetched once from cdnjs at pinned versions, checked
 against pinned sha256 digests, cached under ~/.lemmata/state/learn-vendor and inlined, so the
@@ -17,6 +18,7 @@ import html
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from contextlib import closing
@@ -26,7 +28,7 @@ from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from . import board, verdict_server
+from . import board, story, verdict_server
 from .common import PACKAGE_DIR, STATE
 
 CDN = "https://cdnjs.cloudflare.com/ajax/libs/"
@@ -294,6 +296,192 @@ def rounds_table(path: Path, problem: str) -> str:
     )
 
 
+# --- Story Mode -----------------------------------------------------------------------------
+
+STORY_STATUS = {
+    "active": "in progress",
+    "bridged": "bridged to the goal tree",
+    "abandoned": "abandoned",
+    "superseded": "superseded by other work",
+}
+STEP_MARK = {"ok": "∎", "failed": "✗", "lost": "?", "pending": "○"}
+
+
+def _text(value: Any) -> str:
+    return html.escape(" ".join(str(value or "").split()))
+
+
+def _evidence(check: dict[str, Any]) -> str:
+    """The source verified in the same board snapshot as the checked count."""
+    deps = ", ".join(str(d) for d in check["deps"]) or "none"
+    return (
+        f'<details class="source"><summary>Checked as lemma {_text(check["lemma_id"])}, '
+        f"<code>{_text(check['name'])}</code>, uses {_text(deps)}</summary>"
+        f'<pre class="lean">{lean_html(check["source"].strip())}</pre></details>'
+    )
+
+
+def _object(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _objects(value: Any) -> list[dict[str, Any]]:
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def _tale(action: dict[str, Any]) -> str:
+    """The story side of a ledger row: one solution action."""
+    out = (
+        f'<p><span class="sid">{_text(action.get("id"))}</span> '
+        f'<span class="tex">{_text(action.get("action"))}</span></p>'
+    )
+    if action.get("why"):
+        out += f'<p class="why tex">{_text(action["why"])}</p>'
+    if action.get("new_assumption"):
+        out += f'<p class="assume tex">Assumes {_text(action["new_assumption"])}</p>'
+    return out
+
+
+def _ledger(doc: dict[str, Any], info: dict[str, Any]) -> str:
+    """Steps in chain order, each beside the story actions translated into it."""
+    actions = {a.get("id"): a for a in _objects(doc.get("solution"))}
+    told: dict[Any, list[Any]] = {}
+    for t in _objects(doc.get("translation")):
+        for sid in t.get("step_ids") or []:
+            told.setdefault(sid, []).append(t.get("action_id"))
+    checks = _objects(doc.get("checks"))
+    gap_id = (info["first_open"] or {}).get("step_id")
+    shown: set[Any] = set()
+    rows = []
+    for step in _objects(doc.get("lemmas")):
+        sid = step.get("id")
+        tale = ""
+        for aid in told.get(sid, []):
+            if aid in actions and aid not in shown:
+                shown.add(aid)
+                tale += _tale(actions[aid])
+        mine = [c for c in checks if c.get("step_id") == sid]
+        done = next((c for c in mine if c.get("outcome") == "accepted"), None)
+        if done:
+            mark, evidence = "ok", _evidence(done)
+        elif mine:
+            mark = "lost" if mine[-1].get("outcome") == "lost" else "failed"
+            evidence = f'<p class="diag">{_text(mine[-1].get("diagnostic"))}</p>'
+        else:
+            mark, evidence = "pending", ""
+        gap = sid == gap_id and info["status"] != "bridged"
+        kind = ""
+        if step.get("bridge"):
+            verb = "closes" if step["bridge"] == "close" else "refutes"
+            kind = f'<span class="tag">bridge, {verb} goal {info["goal_id"]}</span>'
+        rows.append(
+            f'<li class="row m-{mark}{" gap" if gap else ""}">'
+            f'<div class="tale">{tale}</div><div class="step">'
+            + ('<p class="gap-note">First open obligation</p>' if gap else "")
+            + f'<p class="step-head"><span class="mark">{STEP_MARK[mark]}</span>'
+            f'<span class="sid">{_text(sid)}</span><code>{_text(step.get("name"))}</code>'
+            f"{kind}</p>"
+            f'<pre class="lean statement">{lean_html(str(step.get("statement") or ""))}</pre>'
+            f"{evidence}</div></li>"
+        )
+    for aid, action in actions.items():
+        if aid not in shown:
+            rows.append(f'<li class="row"><div class="tale">{_tale(action)}</div></li>')
+    return f'<ol class="ledger">{"".join(rows)}</ol>' if rows else ""
+
+
+def _story_card(doc: dict[str, Any]) -> str:
+    info = story.summary(doc)
+    status = info["status"]
+    parts = [
+        f'<article class="story s-{html.escape(status)}">',
+        f'<p class="story-head">Story {info["story_no"]} on goal {info["goal_id"]}, '
+        f"{STORY_STATUS.get(status, html.escape(status))}. {info['checked']} of "
+        f"{info['total']} steps checked.</p>",
+    ]
+    tale = _object(doc.get("story"))
+    if tale.get("setting"):
+        parts.append(f'<p class="setting tex">{_text(tale["setting"])}</p>')
+    claims = _objects(tale.get("claims"))
+    if claims:
+        items = "".join(
+            f'<li{' class="scenery"' if c.get("scenery") else ""}><span class="sid">'
+            f'{_text(c.get("id"))}</span> <span class="tex">{_text(c.get("text"))}</span></li>'
+            for c in claims
+        )
+        parts.append(f'<ul class="claims">{items}</ul>')
+    obstacle = _object(doc.get("obstacle"))
+    if obstacle.get("text"):
+        missing = obstacle.get("missing_implication")
+        parts.append(
+            '<div class="obstacle"><p><b>Obstacle.</b> '
+            f'<span class="tex">{_text(obstacle["text"])}</span></p>'
+            + (f'<p class="cite tex">Missing: {_text(missing)}</p>' if missing else "")
+            + "</div>"
+        )
+    parts.append(_ledger(doc, info))
+    bridge = _object(doc.get("bridge"))
+    if bridge.get("outcome") in ("closed", "refuted"):
+        parts.append(
+            f'<p class="cite">The goal tool {bridge["outcome"]} goal {info["goal_id"]} with '
+            f"lemma {_text(bridge.get('goal_lemma_id'))}; see the proof tree.</p>"
+        )
+    elif bridge.get("outcome") == "failed":
+        parts.append(f'<p class="diag">Bridge refused: {_text(bridge.get("diagnostic"))}</p>')
+    dictionary = _objects(doc.get("dictionary"))
+    if dictionary:
+        rows = "".join(
+            f'<tr><td class="sid">{_text(d.get("id"))}</td>'
+            f'<td class="tex">{_text(d.get("story"))}</td>'
+            f"<td><code>{_text(d.get('math'))}</code></td><td>{_text(d.get('direction'))}</td></tr>"
+            for d in dictionary
+        )
+        parts.append(
+            '<details class="source"><summary>Dictionary</summary><div class="dict-wrap">'
+            '<table class="dict"><thead><tr><th>Id</th><th>In the story</th>'
+            "<th>In the mathematics</th><th>Direction</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></div></details>"
+        )
+    faith = _object(doc.get("faithfulness"))
+    if faith.get("lost_case"):
+        tried = faith.get("tried")
+        parts.append(
+            '<details class="source"><summary>Hard case the story must not lose</summary>'
+            f'<p class="tex">{_text(faith["lost_case"])}</p>'
+            + (f'<p class="cite tex">Tried: {_text(tried)}</p>' if tried else "")
+            + "</details>"
+        )
+    if doc.get("reason") and status != "active":
+        parts.append(f'<p class="cite">Ended: {_text(doc["reason"])}</p>')
+    parts.append("</article>")
+    return "\n".join(parts)
+
+
+def stories_html(problem: str) -> str:
+    """The Story section body, or "" without stories. The most successful story leads;
+    unreadable story data leaves a note and the rest of the page intact."""
+    try:
+        docs = story.rank(story.stories(problem, sources=True))
+        if not docs:
+            return ""
+        lead, *rest = docs
+        out = [_story_card(lead)]
+        for doc in rest:
+            info = story.summary(doc)
+            out.append(
+                f'<details class="attempt"><summary>Story {info["story_no"]}, '
+                f"{STORY_STATUS.get(info['status'], html.escape(info['status']))}: "
+                f"{info['checked']} of {info['total']} steps checked</summary>"
+                f"{_story_card(doc)}</details>"
+            )
+    except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as e:
+        return f'<p class="empty">Story data could not be read ({_text(e)}).</p>'
+    return (
+        '<p class="cite">A story is a way to find lemmas. Only steps marked ∎ are Lean-checked;'
+        " the verdict above never depends on a story.</p>" + "\n".join(out)
+    )
+
+
 # --- page ---------------------------------------------------------------------------------
 
 
@@ -346,6 +534,7 @@ def render(problem: str, explanation: str | None, run_jsonl: Path | None = None)
             "<code>rounds.cmd -Learn</code> or pass <code>--explanation</code>.</p>"
         )
     template = (PACKAGE_DIR / "learn.html").read_text(encoding="utf-8")
+    stories = stories_html(problem)
     fields = {
         "title": html.escape(c["title"]),
         "informal": html.escape(c["informal"]),
@@ -363,9 +552,15 @@ def render(problem: str, explanation: str | None, run_jsonl: Path | None = None)
         "problem": html.escape(problem),
         "generated": time.strftime("%Y-%m-%d %H:%M"),
         "assets": _assets(),
+        "story": (
+            '<section aria-labelledby="h-story"><h2 id="h-story"><span class="num">3</span>'
+            f"Story</h2>{stories}</section>"
+            if stories
+            else ""
+        ),
         "rounds": (
-            '<section aria-labelledby="h-rounds"><h2 id="h-rounds"><span class="num">3</span>'
-            f"Rounds</h2>{rounds_table(run_jsonl, problem)}</section>"
+            '<section aria-labelledby="h-rounds"><h2 id="h-rounds"><span class="num">'
+            f"{4 if stories else 3}</span>Rounds</h2>{rounds_table(run_jsonl, problem)}</section>"
             if run_jsonl
             else ""
         ),

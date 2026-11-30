@@ -36,6 +36,14 @@ verdict is read from the round log's accepted submit_verdict result.
 an explanation (<Name>-learn.md, prompt from `goals prompt --learn`), then `lemmata-mcp learn`
 renders <Name>-learn.html, a self-contained page with the goal tree and Lean sources.
 
+-StoryMode: every round prompt (first, brief, custom template or fallback) also asks the agent
+to work in story mode: besides ordinary work, the coordinator runs at most one Story worker
+(stage contract from `whiteboard.story_record op=contract`) inside the same round cap, at most
+two stories per challenge. After each round `goals stories --out` copies the stories into
+<Name>-stories.json (the portable checkpoint; the whiteboard stays authoritative) and the log
+names leaf, obstacle, checked/total steps and the first open step. Stories never count as
+progress. -Resume keeps the run's earlier -StoryMode choice unless the switch is given again.
+
 Runs only on the ChatGPT login in %USERPROFILE%\.lemmata; API keys are removed from the
 environment, and the runner stops if the login is not ChatGPT.
 
@@ -47,6 +55,9 @@ lemmata\rounds.cmd -Challenge <id> -Name even -MaxRounds 2 -DryRun   # write rou
 
 .EXAMPLE
 lemmata\rounds.cmd -Challenge <id> -Name even -Learn -DryRun   # also write the Learn step's files
+
+.EXAMPLE
+lemmata\rounds.cmd -Challenge <id> -Name e699 -StoryMode -Learn   # one Story worker beside the rounds
 #>
 param(
     [Parameter(Mandatory)][string]$Challenge,
@@ -69,6 +80,7 @@ param(
     [string]$WebhookEnv = (Join-Path $env:USERPROFILE 'lemmata-run\t3_webhook.env'),
     [switch]$Resume,
     [switch]$Learn,
+    [switch]$StoryMode,
     [switch]$DryRun
 )
 
@@ -170,6 +182,29 @@ Read the whiteboard first and build on what earlier rounds recorded; do not re-d
 This round must make Lean-checked progress: prove or refute a new lemma that narrows the open cases.
 End with `submit_verdict` (UNRESOLVED citing lemma ids, or PROVED/DISPROVED with a certificate).
 '@
+
+# -StoryMode adds this request to whichever prompt was selected; lemmata-math.md has the rules.
+$storyRequest = "`n`nStory mode: work on challenge $Challenge in story mode (see Story mode in your" +
+    " instructions). Ordinary proof and counterexample work keeps priority; run at most one Story" +
+    " worker within this round's time, resuming the active story if there is one" +
+    " (whiteboard.story_record op=start returns it). No extra round is added for a story.`n"
+
+# Copies the stories into <Name>-stories.json and logs one line per story. $null when story mode
+# is off or the export fails (a reporting gap only: the whiteboard keeps the stories).
+function Export-Stories([string]$When) {
+    if (-not $StoryMode) { return $null }
+    $file = Join-Path $OutDir "$Name-stories.json"
+    $result = Get-Json @('goals', 'stories', $Challenge, '--out', "$outWsl/$Name-stories.json")
+    if (-not $result) { Write-Log "stories ($When): export unavailable"; return $null }
+    $list = @($result.stories)
+    if (-not $list.Count) { Write-Log "stories ($When): none yet" }
+    foreach ($s in $list) {
+        $open = if ($s.first_open) { "first open step $($s.first_open.step_id)" } else { 'no open step' }
+        $obstacle = if ($s.obstacle) { $s.obstacle } else { '(not named yet)' }
+        Write-Log "story $($s.story_no) ($When): $($s.status), leaf $($s.goal_id), stage $($s.stage), obstacle: $obstacle; checked $($s.checked)/$($s.total), $open; $file"
+    }
+    $result
+}
 
 function Get-RoundPrompt([int]$N) {
     $target = "`n`nTime: aim to finish this round within $RoundTargetMinutes minutes (soft target)." +
@@ -281,8 +316,13 @@ if ($Resume) {
         if ($PSBoundParameters.ContainsKey('Brief') -and [bool]$Brief -ne $wasBrief) {
             Write-Log "resume override: -Brief:$([bool]$Brief) (run was brief=$wasBrief)"
         } else { $Brief = [switch]$wasBrief }
+        $wasStory = $mode.story_mode -eq $true
+        if ($PSBoundParameters.ContainsKey('StoryMode') -and [bool]$StoryMode -ne $wasStory) {
+            Write-Log "resume override: -StoryMode:$([bool]$StoryMode) (run was story_mode=$wasStory)"
+        } else { $StoryMode = [switch]$wasStory }
     }
     Write-Log "resuming at round $round from thread $forkFrom ($noProgress no-progress rounds so far)"
+    $null = Export-Stories 'resume'
 }
 $lastThread = $forkFrom  # the Learn step forks the newest thread, also in -Fresh mode
 if ($Fresh) { $forkFrom = $null }
@@ -292,7 +332,7 @@ $deadline = (Get-Date).AddHours($TimeCapHours)
 $failures = 0
 $status = $null
 $lastRound = 0
-Write-Log "run $Name on $Challenge (max $MaxRounds rounds, no-progress $NoProgressRounds, cap ${TimeCapHours}h, round target ${RoundTargetMinutes}m, round cap ${RoundCapHours}h, stall $StallCalls calls, $(if ($Fresh) { 'fresh' } else { 'fork' }) mode$(if ($Brief) { ', brief' }))"
+Write-Log "run $Name on $Challenge (max $MaxRounds rounds, no-progress $NoProgressRounds, cap ${TimeCapHours}h, round target ${RoundTargetMinutes}m, round cap ${RoundCapHours}h, stall $StallCalls calls, $(if ($Fresh) { 'fresh' } else { 'fork' }) mode$(if ($Brief) { ', brief' })$(if ($StoryMode) { ', story mode' }))"
 
 while (-not $status) {
     if ($round -gt $MaxRounds) { $status = 'max-rounds'; break }
@@ -319,6 +359,7 @@ while (-not $status) {
         $status = 'verdict'; break
     }
     $promptText = Get-RoundPrompt $round
+    if ($StoryMode) { $promptText += "$storyRequest Record attempt_id $attemptId when starting a story." }
     [IO.File]::WriteAllText($promptFile, $promptText, $utf8)
     $promptBytes = $utf8.GetByteCount($promptText)
     $cmdLines = Write-LaunchCmd $launch "ROUND_LAUNCH r$round ATTEMPT=$attemptId MODE=$sessionMode" $promptFile $lastMessage $log $forkFrom
@@ -327,6 +368,9 @@ while (-not $status) {
     if ($DryRun) {
         Write-Log "dry run: round $round prompt $promptFile"
         Write-Log "dry run: launch $launch"
+        if ($StoryMode) {
+            Write-Log "dry run: story mode on: the prompt asks for at most one Story worker inside the round cap (2 stories per challenge); stories export to $(Join-Path $OutDir "$Name-stories.json") after each round"
+        }
         Write-Host ($cmdLines -join "`n")
         $status = 'dry-run'
         break
@@ -350,11 +394,14 @@ while (-not $status) {
     $ingest = Get-Json @('goals', 'record-attempt', $Challenge, '--round', "$round", '--log', $logWsl,
         '--attempt-id', $attemptId, '--timings', $timingsWsl, '--stall-calls', "$StallCalls")
     if (-not $tele) { Write-Log 'telemetry unavailable for this round' }
+    $stories = Export-Stories "round $round"
 
     $record = [ordered]@{
         schema_version = 2; round = $round; challenge_id = $Challenge; attempt_id = $attemptId
         attempt = if ($tele) { $tele.attempt } else { $null }
         session_mode = $sessionMode; brief = [bool]$Brief; prompt_bytes = $promptBytes
+        story_mode = [bool]$StoryMode
+        stories = if ($stories) { [ordered]@{ file = "$Name-stories.json"; summaries = @($stories.stories) } } else { $null }
         thread_id = $parsed.thread; fork_from = $forkFrom; exit_code = $exitCode
         killed = $killed; turn_completed = $parsed.completed; failed = $failed
         started = $started.ToString('o'); ended = (Get-Date).ToString('o')
@@ -432,6 +479,7 @@ function Invoke-Learn([string]$Thread) {
         Write-Log 'learn: no thread to fork; the page has no explanation'
     }
     if (Test-Path -LiteralPath $md) { $learnArgs += @('--explanation', "$outWsl/$Name-learn.md") }
+    $null = Export-Stories 'learn'  # the page reads the whiteboard; this refreshes the checkpoint
     if ($null -ne (Invoke-Mcp $learnArgs)) { Write-Log "Learn page: $base.html" }
     else { Write-Log 'learn: lemmata-mcp learn failed' }
 }

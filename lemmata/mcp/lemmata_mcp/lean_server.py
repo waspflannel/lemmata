@@ -780,6 +780,7 @@ def register_lemma(
         if name is not None and name != row["name"]:
             return _reject(f"lemma {lemma_id} is named {row['name']!r}, not {name!r}")
         problem = row["problem"]
+        name = row["name"]
     elif not (problem and name and informal):
         return _reject("a new lemma needs problem, name and informal (or pass lemma_id)")
     else:
@@ -798,6 +799,7 @@ def register_lemma(
     types = prepared["types"]
     if name is not None and lemma_id is None and name not in types:
         return _reject(f"`{name}` is not declared in code", declarations=sorted(types))
+    target = None
     if lean_statement is not None:
         target = name if name in types else list(types)[-1]
         response = repl.command(
@@ -806,6 +808,14 @@ def register_lemma(
         errors = [m for m in response.get("messages", []) if m["severity"] == "error"]
         if errors or "env" not in response:
             return _reject(f"`{target}` does not have type lean_statement")
+
+    def attest(db: sqlite3.Connection, lid: int, proof_ref: str) -> None:
+        if lean_statement is not None and target == name:
+            db.execute(
+                "INSERT OR REPLACE INTO checked_statements VALUES (?, ?, ?)",
+                (lid, lean_statement, proof_ref),
+            )
+
     deps = prepared["deps"]
     db = board.connect()
     created = False
@@ -833,7 +843,9 @@ def register_lemma(
                     and informal in (None, row["statement"])
                 )
                 if same:
-                    db.execute("ROLLBACK")
+                    assert lemma_id is not None
+                    attest(db, lemma_id, row["proof_ref"])
+                    db.execute("COMMIT")
                     return {
                         "registered": True,
                         "lemma_id": lemma_id,
@@ -867,6 +879,8 @@ def register_lemma(
                 fields["owner"] = owner
             board.update_lemma(lemma_id, db, **fields)
         ref = board.record_proved_lemma(lemma_id, code, types, db)
+        db.execute("DELETE FROM checked_statements WHERE lemma_id = ?", (lemma_id,))
+        attest(db, lemma_id, f"lean:{ref}")
         db.execute("COMMIT")
     except (ValueError, sqlite3.IntegrityError) as e:
         if db.in_transaction:

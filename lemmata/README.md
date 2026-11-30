@@ -169,6 +169,50 @@ own, without an explanation, for any challenge. After a run has stopped, the pag
 hand with `lemmata-mcp learn <id> --explanation <md> --out <html>` (`-Resume` refuses a run that
 ended with a verdict).
 
+### Story Mode
+
+Story Mode follows one everyday idea (a dispatcher auditing delivery vans, say) as far as Lean
+accepts it, beside the ordinary proof and counterexample work. It works two ways:
+
+```bat
+C:\lemmata\lemmata\rounds.cmd -Challenge <id> -Name e699 -StoryMode -Learn
+```
+
+or, in an ordinary lemmata chat, `Work on challenge <id> in story mode.` The flag only adds that
+request to each round prompt (first, brief, template or fallback), so both paths follow the
+same rules: the short Story mode section of `lemmata-math.md`, and the full stage contract the
+Story worker loads with `whiteboard.story_record(problem, op="contract")`
+(`lemmata_mcp/story_contract.md`). The normal prompt stays compact.
+
+- **Caps.** The coordinator runs at most one Story worker at a time, inside the ordinary round
+  cap, after normal work has its share. At most two stories per challenge, one active; a second
+  one needs the first abandoned with a reason and a different setting. A story stops on a
+  missing mapping after one revision, a failed step after one repair, a duplicate idea, a stale
+  leaf or the round cap. No extra round is ever added for a story.
+- **Stages.** Anchor (exact leaf statement), story, dictionary, obstacle, solution, backwards
+  translation into numbered Lean steps ending in a bridge to the leaf (or its negation), then
+  forward checks one step at a time with `register_lemma(lean_statement=..., use_lemmas=...)`.
+  `freeze` refuses unmapped claims or actions, unproved assumptions, unknown or later
+  dependencies and a missing hard case, then freezes the mapping and statements.
+- **Authority.** A step is checked only when its board lemma is proved, of this challenge, with
+  the step's name, exact statement and dependencies. Older registrations need a fresh
+  named type check before they can earn a story check mark. The story is `bridged` only when the goal tree
+  shows the leaf closed or refuted by a lemma built on the bridge step. Stories never change a
+  goal or verdict and count zero toward progress and stall counters.
+- **Files and resume.** Each story is one versioned JSON document in the whiteboard (`stories`
+  table, revision-checked writes). After every round, and on `-Resume` and before Learn, the
+  runner runs `lemmata-mcp goals stories <id> --out` to write `<Name>-stories.json` atomically
+  (the portable checkpoint; the whiteboard is authoritative), logs leaf, obstacle, checked/total
+  and the first open step, and adds the summaries to the round's `run.jsonl` record. A killed
+  round leaves the story active: the next `op=start` returns it, `check` without a lemma id
+  adopts an already registered step, and work continues at the first open step. `-Resume` keeps
+  the run's `-StoryMode` choice.
+- **Statuses.** `active` (in progress), `bridged` (the goal tool resolved the leaf through the
+  bridge), `abandoned` (with its reason), `superseded` (other work resolved the leaf first).
+  Learn leads with the most successful story (bridged, then the longest checked chain) and keeps
+  earlier attempts expandable, each step beside the story action it came from, with its Lean
+  source when checked and the first open obligation marked.
+
 ## Math tools (`lemmata/mcp`)
 
 Five Python MCP servers plus upstream [lean-lsp-mcp](https://github.com/oOo0oOo/lean-lsp-mcp),
