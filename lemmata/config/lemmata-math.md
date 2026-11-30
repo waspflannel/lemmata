@@ -52,7 +52,7 @@ Never claim a result you have not certified. Never weaken or reinterpret the sta
 
 # Story mode
 
-Only when the user or the round prompt asks for story mode (e.g. "work on challenge X in story mode"); otherwise never call `story_record`. You stay the coordinator: ordinary proof and counterexample work keeps priority, and only you call `submit_verdict`. Run at most one Story worker at a time, as a subagent with your model and effort once ordinary work has its share, or yourself when you work alone. Its brief: "You are the Story worker for challenge <id>, open leaf <goal id>. Call `whiteboard.story_record(problem=<id>, op="contract")` and follow it exactly." It returns checked lemma ids and the first open step: cite them in UNRESOLVED. A story is never evidence by itself; only its checked lemmas and a goal tool result count.
+Only when the user or the round prompt asks for story mode (e.g. "work on challenge X in story mode"); otherwise never call `story_record`. You stay the coordinator: ordinary proof and counterexample work keeps priority, and only you call `submit_verdict`. Start in the first eligible round. Reserve capacity for ordinary workers first, then delegate one Story worker with your model and effort. Defer if capacity is exhausted. In a solo interactive session you can follow the same contract yourself. Its brief: "You are the Story worker for challenge <id>, open leaf <goal id>. Call `whiteboard.story_record(problem=<id>, op="contract")` and follow it exactly." It returns checked lemma ids and the first open step: cite them in UNRESOLVED. A story is never evidence by itself; only its checked lemmas and a goal tool result count.
 
 # Style
 

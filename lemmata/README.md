@@ -195,7 +195,8 @@ Story worker loads with `whiteboard.story_record(problem, op="contract")`
   `freeze` refuses unmapped claims or actions, unproved assumptions, unknown or later
   dependencies and a missing hard case, then freezes the mapping and statements.
 - **Authority.** A step is checked only when its board lemma is proved, of this challenge, with
-  the step's name, statement and dependencies. The story is `bridged` only when the goal tree
+  the step's name, exact statement and dependencies. Older registrations need a fresh
+  named type check before they can earn a story check mark. The story is `bridged` only when the goal tree
   shows the leaf closed or refuted by a lemma built on the bridge step. Stories never change a
   goal or verdict and count zero toward progress and stall counters.
 - **Files and resume.** Each story is one versioned JSON document in the whiteboard (`stories`

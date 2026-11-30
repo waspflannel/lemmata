@@ -356,6 +356,8 @@ def parse_attempt(
         call = calls[item_id]
         if call["status"] == "unfinished":
             continue
+        if call["server"] == "whiteboard" and call["tool"] == "story_record":
+            continue
         moved = transition(call)
         if call["server"] == "lean" and call["tool"].startswith("goal_") and moved is None:
             undecodable = True

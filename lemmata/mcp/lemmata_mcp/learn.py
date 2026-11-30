@@ -311,27 +311,13 @@ def _text(value: Any) -> str:
     return html.escape(" ".join(str(value or "").split()))
 
 
-def _evidence(problem: str, check: dict[str, Any]) -> tuple[str, str]:
-    """(mark, html) for an accepted check, re-resolved against the board: the lemma must still
-    be proved, of this challenge, with the source the check recorded."""
-    try:
-        row = board.lemma_row(int(check["lemma_id"]))
-    except (ValueError, TypeError, KeyError):
-        return "lost", f'<p class="diag">Lemma {_text(check.get("lemma_id"))} is missing.</p>'
-    if (
-        row["problem"] != problem
-        or row["status"] != "proved"
-        or row["proof_ref"] != check.get("proof_ref")
-    ):
-        return "lost", (
-            f'<p class="diag">Lemma {row["id"]} no longer matches the checked source; this step '
-            "is not counted.</p>"
-        )
-    deps = ", ".join(str(d) for d in row["deps"]) or "none"
-    return "ok", (
-        f'<details class="source"><summary>Checked as lemma {row["id"]}, '
-        f"<code>{html.escape(row['name'])}</code>, uses {deps}</summary>"
-        f'<pre class="lean">{lean_html((row["lean_source"] or "").strip())}</pre></details>'
+def _evidence(check: dict[str, Any]) -> str:
+    """The source verified in the same board snapshot as the checked count."""
+    deps = ", ".join(str(d) for d in check["deps"]) or "none"
+    return (
+        f'<details class="source"><summary>Checked as lemma {_text(check["lemma_id"])}, '
+        f"<code>{_text(check['name'])}</code>, uses {_text(deps)}</summary>"
+        f'<pre class="lean">{lean_html(check["source"].strip())}</pre></details>'
     )
 
 
@@ -356,7 +342,7 @@ def _tale(action: dict[str, Any]) -> str:
     return out
 
 
-def _ledger(problem: str, doc: dict[str, Any], info: dict[str, Any]) -> str:
+def _ledger(doc: dict[str, Any], info: dict[str, Any]) -> str:
     """Steps in chain order, each beside the story actions translated into it."""
     actions = {a.get("id"): a for a in _objects(doc.get("solution"))}
     told: dict[Any, list[Any]] = {}
@@ -377,10 +363,10 @@ def _ledger(problem: str, doc: dict[str, Any], info: dict[str, Any]) -> str:
         mine = [c for c in checks if c.get("step_id") == sid]
         done = next((c for c in mine if c.get("outcome") == "accepted"), None)
         if done:
-            mark, evidence = _evidence(problem, done)
+            mark, evidence = "ok", _evidence(done)
         elif mine:
-            mark = "failed"
-            evidence = f'<p class="diag">Lean refused it: {_text(mine[-1].get("diagnostic"))}</p>'
+            mark = "lost" if mine[-1].get("outcome") == "lost" else "failed"
+            evidence = f'<p class="diag">{_text(mine[-1].get("diagnostic"))}</p>'
         else:
             mark, evidence = "pending", ""
         gap = sid == gap_id and info["status"] != "bridged"
@@ -398,10 +384,13 @@ def _ledger(problem: str, doc: dict[str, Any], info: dict[str, Any]) -> str:
             f'<pre class="lean statement">{lean_html(str(step.get("statement") or ""))}</pre>'
             f"{evidence}</div></li>"
         )
+    for aid, action in actions.items():
+        if aid not in shown:
+            rows.append(f'<li class="row"><div class="tale">{_tale(action)}</div></li>')
     return f'<ol class="ledger">{"".join(rows)}</ol>' if rows else ""
 
 
-def _story_card(problem: str, doc: dict[str, Any]) -> str:
+def _story_card(doc: dict[str, Any]) -> str:
     info = story.summary(doc)
     status = info["status"]
     parts = [
@@ -430,7 +419,7 @@ def _story_card(problem: str, doc: dict[str, Any]) -> str:
             + (f'<p class="cite tex">Missing: {_text(missing)}</p>' if missing else "")
             + "</div>"
         )
-    parts.append(_ledger(problem, doc, info))
+    parts.append(_ledger(doc, info))
     bridge = _object(doc.get("bridge"))
     if bridge.get("outcome") in ("closed", "refuted"):
         parts.append(
@@ -472,18 +461,18 @@ def stories_html(problem: str) -> str:
     """The Story section body, or "" without stories. The most successful story leads;
     unreadable story data leaves a note and the rest of the page intact."""
     try:
-        docs = story.rank(story.stories(problem))
+        docs = story.rank(story.stories(problem, sources=True))
         if not docs:
             return ""
         lead, *rest = docs
-        out = [_story_card(problem, lead)]
+        out = [_story_card(lead)]
         for doc in rest:
             info = story.summary(doc)
             out.append(
                 f'<details class="attempt"><summary>Story {info["story_no"]}, '
                 f"{STORY_STATUS.get(info['status'], html.escape(info['status']))}: "
                 f"{info['checked']} of {info['total']} steps checked</summary>"
-                f"{_story_card(problem, doc)}</details>"
+                f"{_story_card(doc)}</details>"
             )
     except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as e:
         return f'<p class="empty">Story data could not be read ({_text(e)}).</p>'

@@ -48,7 +48,7 @@ passes the story's current `revision` (a stale revision is refused: `read`, then
    every action. `lemmas` = [{id, name, statement, deps, bridge?}]: stable step ids, Lean
    declaration names, exact Lean types; `deps` are strictly earlier step ids or proved board
    lemma ids. The last step is the bridge, with `bridge: "close"` (its statement is the leaf)
-   or `bridge: "refute"` (its statement is the negation), also for a proposed disproof.
+   or `bridge: "refute"` (use exactly `¬ (<target.goal_statement>)`), also for a proposed disproof.
    `faithfulness` = {conditions: [{condition, carried_by}], lost_case, tried, obligations:
    [{id, action_id, assumption, step_id}]}.
 7. Check forwards, one step at a time, starting from the first unchecked step whose

@@ -359,7 +359,7 @@ while (-not $status) {
         $status = 'verdict'; break
     }
     $promptText = Get-RoundPrompt $round
-    if ($StoryMode) { $promptText += $storyRequest }
+    if ($StoryMode) { $promptText += "$storyRequest Record attempt_id $attemptId when starting a story." }
     [IO.File]::WriteAllText($promptFile, $promptText, $utf8)
     $promptBytes = $utf8.GetByteCount($promptText)
     $cmdLines = Write-LaunchCmd $launch "ROUND_LAUNCH r$round ATTEMPT=$attemptId MODE=$sessionMode" $promptFile $lastMessage $log $forkFrom

@@ -178,6 +178,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS dead_ends_provenance
 """
 # Story Mode (story.py): one versioned JSON document per story; at most one active per problem.
 STORIES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS checked_statements (
+  lemma_id INTEGER PRIMARY KEY,
+  statement TEXT NOT NULL,
+  proof_ref TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS stories (
   problem TEXT NOT NULL,
   story_no INTEGER NOT NULL,
@@ -1054,7 +1059,7 @@ def lemma_update(
 
     `proved` is set only by the lean server's `register_lemma` (after a Lean check) and
     `refuted` only by recorded coverage with outcome `lemma_refuted`. A proved lemma's
-    `lean_statement` is Lean-checked and cannot be changed here.
+    statement and dependencies are immutable through this tool.
     """
     if status is not None and status not in WORKER_LEMMA_STATUSES:
         raise ValueError(f"workers may set status to {WORKER_LEMMA_STATUSES} only")
@@ -1070,16 +1075,15 @@ def lemma_update(
     }
     if owner in SERVER_OWNERS:
         raise ValueError(f"owner {owner!r} is reserved for the lean server")
-    refuse_goal_lemma(lemma_id)
-    proved = lemma_row(lemma_id)["status"] == "proved"
-    if status is not None and proved:
-        raise ValueError(f"lemma {lemma_id} is proved; its status cannot change")
-    if lean_statement is not None and proved:
-        raise ValueError(
-            f"lemma {lemma_id} is proved; its lean_statement is the Lean-checked one"
-            " (register_lemma with lean_statement changes it)"
-        )
-    update_lemma(lemma_id, **fields)
+    with contextlib.closing(connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = lemma_row(lemma_id, db)
+        if row["owner"] in SERVER_OWNERS:
+            raise ValueError(f"lemma {lemma_id} belongs to the goal tree")
+        if row["status"] == "proved" and fields.keys() & {"status", "deps", "lean_statement"}:
+            raise ValueError(f"lemma {lemma_id} is proved; its checked fields cannot change")
+        if fields:
+            update_lemma(lemma_id, db, **fields)
     return {"ok": True}
 
 

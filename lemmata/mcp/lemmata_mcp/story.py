@@ -49,7 +49,6 @@ FIELDS = (
 )
 DIRECTIONS = ("forward", "backward", "both")
 LEAN_NAME = re.compile(r"^[^\W\d][\w.'!?₀-₉]*$")
-LIVE_GOAL = ("open", "split")
 
 
 def contract() -> str:
@@ -59,13 +58,53 @@ def contract() -> str:
 # --- document --------------------------------------------------------------------------------
 
 
-def _load(db: sqlite3.Connection, problem: str, story_no: int) -> dict[str, Any]:
+def _load(
+    db: sqlite3.Connection, problem: str, story_no: int, *, sources: bool = False
+) -> dict[str, Any]:
     row = db.execute(
         "SELECT doc FROM stories WHERE problem = ? AND story_no = ?", (problem, story_no)
     ).fetchone()
     if row is None:
         raise ValueError(f"no story {story_no} for {problem}")
-    return json.loads(row["doc"])
+    doc = json.loads(row["doc"])
+    if (
+        doc.get("schema_version") != SCHEMA_VERSION
+        or doc.get("challenge_id") != problem
+        or doc.get("story_no") != story_no
+        or type(doc.get("goal_id")) is not int
+    ):
+        raise ValueError(f"invalid or unsupported document for story {story_no}")
+    # Historical records keep their diagnostics. Only current checked evidence counts.
+    valid = {}
+    previous = _accepted(doc)
+    for step in _steps(doc) if previous else ():
+        check = previous.get(step.get("id"))
+        if check is None:
+            continue
+        deps = [valid.get(d) if isinstance(d, str) else d for d in step.get("deps", [])]
+        evidence = checked_row(db, problem, step, check["lemma_id"], deps)
+        if evidence and evidence["proof_ref"] == check.get("proof_ref"):
+            valid[step["id"]] = check["lemma_id"]
+            if sources:
+                check["source"] = evidence["lean_source"]
+        else:
+            check.update(outcome="lost", diagnostic="The checked registration changed.")
+    if doc["status"] == "bridged" and _resolution(db, doc) != "bridged":
+        doc["bridge"] = None
+        _end(doc, "superseded", "The goal tree no longer confirms this bridge.")
+    return doc
+
+
+def checked_row(db, problem, step, lemma_id, deps):
+    row = db.execute(
+        "SELECT l.* FROM lemmas l JOIN checked_statements c ON c.lemma_id = l.id"
+        " WHERE l.id = ? AND l.problem = ? AND l.name = ? AND l.status = 'proved'"
+        " AND c.statement = ? AND c.proof_ref = l.proof_ref",
+        (lemma_id, problem, step["name"], step["statement"]),
+    ).fetchone()
+    if row is None or sorted(json.loads(row["deps"]), key=str) != sorted(deps, key=str):
+        return None
+    return {**dict(row), "deps": json.loads(row["deps"])}
 
 
 def _save(db: sqlite3.Connection, doc: dict[str, Any]) -> None:
@@ -139,13 +178,14 @@ def _resolution(db: sqlite3.Connection, doc: dict[str, Any]) -> str:
         goal = board.live_goal(doc["challenge_id"], doc["goal_id"], db)
     except ValueError:
         return "superseded"
-    if goal["status"] in LIVE_GOAL:
+    if goal["status"] == "open":
         return "live"
     steps = _steps(doc)
     bridge = _accepted(doc).get(steps[-1].get("id")) if steps else None
     kind = steps[-1].get("bridge") if steps else None
     wanted = {"close": "closed", "refute": "refuted"}.get(kind or "")
-    if bridge and goal["status"] == wanted and goal["lemma_id"] is not None:
+    complete = len(_accepted(doc)) == len(steps)
+    if complete and bridge and goal["status"] == wanted and goal["lemma_id"] is not None:
         try:
             chain = board.lemma_chain([goal["lemma_id"]], db)
         except ValueError:
@@ -197,6 +237,20 @@ def mapping_problems(db: sqlite3.Connection, doc: dict[str, Any]) -> list[str]:
     faith = doc.get("faithfulness") or {}
     known = claim_ids | set(dict_ids) | set(step_ids)
 
+    if not story.get("setting"):
+        out.append("story.setting is missing")
+    for key in ("binders", "hypotheses", "quantifier_order", "checked_ids"):
+        if key not in target:
+            out.append(f"target.{key} is missing")
+    for key in ("conclusion", "residual_case"):
+        if not target.get(key):
+            out.append(f"target.{key} is missing")
+    for lid in _list(target.get("checked_ids")):
+        if type(lid) is not int or not db.execute(
+            "SELECT 1 FROM lemmas WHERE problem = ? AND id = ? AND status = 'proved'",
+            (doc["challenge_id"], lid),
+        ).fetchone():
+            out.append(f"target references an unknown or unproved lemma: {lid}")
     if not target.get("goal_statement"):
         out.append("target.goal_statement is missing")
     if not claims:
@@ -204,6 +258,8 @@ def mapping_problems(db: sqlite3.Connection, doc: dict[str, Any]) -> list[str]:
     if len(set(dict_ids)) != len(dict_ids) or None in dict_ids:
         out.append("dictionary ids must be present and unique")
     for entry in dictionary:
+        if not entry.get("domain") or not entry.get("story"):
+            out.append(f"dictionary {entry.get('id')}: missing story meaning or domain")
         if not entry.get("math"):
             out.append(f"dictionary {entry.get('id')}: no math expression")
         if entry.get("direction") not in DIRECTIONS:
@@ -220,11 +276,20 @@ def mapping_problems(db: sqlite3.Connection, doc: dict[str, Any]) -> list[str]:
     if not (obstacle.get("text") and obstacle.get("missing_implication")):
         out.append("obstacle needs text and missing_implication")
     blocked = _list(obstacle.get("claim_ids"))
+    if not blocked:
+        out.append("obstacle has no affected claim ids")
     out += [f"obstacle: unknown claim {c}" for c in blocked if c not in claim_ids]
     if not solution:
         out.append("solution is empty")
     obligations = _list(faith.get("obligations"))
-    covered = {o.get("action_id") for o in obligations if o.get("step_id") in step_ids}
+    covered = set()
+    for obligation in obligations:
+        if (not obligation.get("id") or not obligation.get("assumption")
+                or obligation.get("step_id") not in step_ids
+                or obligation.get("action_id") not in action_ids):
+            out.append("every obligation needs an id, assumption, known step and action")
+        else:
+            covered.add(obligation["action_id"])
     for action in solution:
         aid = action.get("id")
         if not _list(action.get("dictionary_ids")):
@@ -232,13 +297,26 @@ def mapping_problems(db: sqlite3.Connection, doc: dict[str, Any]) -> list[str]:
         refs = _list(action.get("dictionary_ids"))
         out += [f"action {aid}: unknown dictionary id {r}" for r in refs if r not in dict_ids]
         cited = _list(action.get("claim_ids"))
+        if not cited or not action.get("action") or not action.get("why"):
+            out.append(f"action {aid}: needs an action, explanation and cited claims")
         out += [f"action {aid}: unknown claim {c}" for c in cited if c not in claim_ids]
         if action.get("new_assumption") and aid not in covered:
             out.append(f"action {aid}: new assumption without an obligation proved by a step")
+    if any(not isinstance(i, str) or not i for i in known | action_ids):
+        out.append("claim, action, dictionary and step IDs must be nonempty strings")
+    if len(claim_ids) != len(claims) or len(action_ids) != len(solution):
+        out.append("claim and action IDs must be unique")
+    hypotheses = _ids(target.get("hypotheses"))
+    for entry in dictionary:
+        for ref in _list(entry.get("hypothesis_ids")):
+            if ref not in hypotheses:
+                out.append(f"dictionary {entry.get('id')}: unknown hypothesis {ref}")
     translated = {t.get("action_id") for t in _list(doc.get("translation"))}
     out += [f"action {a}: not translated" for a in sorted(action_ids - translated, key=str)]
     for t in _list(doc.get("translation")):
         aid = t.get("action_id")
+        if aid not in action_ids or not t.get("inference") or not _list(t.get("step_ids")):
+            out.append(f"translation needs a known action, inference and steps: {aid}")
         out += [f"translation of {aid}: unknown step {s}" for s in _list(t.get("step_ids"))
                 if s not in step_ids]
     if not steps:
@@ -252,7 +330,9 @@ def mapping_problems(db: sqlite3.Connection, doc: dict[str, Any]) -> list[str]:
         sid = step.get("id")
         if not (isinstance(step.get("name"), str) and LEAN_NAME.match(step["name"])):
             out.append(f"step {sid}: name must be a Lean identifier")
-        if not step.get("statement"):
+        if not isinstance(step.get("deps", []), list):
+            out.append(f"step {sid}: deps must be a list")
+        if not isinstance(step.get("statement"), str) or not step["statement"].strip():
             out.append(f"step {sid}: no statement")
         for dep in _list(step.get("deps")):
             if isinstance(dep, int) and not isinstance(dep, bool):
@@ -269,6 +349,11 @@ def mapping_problems(db: sqlite3.Connection, doc: dict[str, Any]) -> list[str]:
             out.append(f"step {sid}: only the last step is the bridge")
         if last and step.get("bridge") not in ("close", "refute"):
             out.append(f"step {sid}: the last step must be the bridge (close or refute)")
+    if steps:
+        goal = target.get("goal_statement")
+        wanted = f"¬ ({goal})" if steps[-1].get("bridge") == "refute" else goal
+        if steps[-1].get("statement") != wanted:
+            out.append(f"the bridge must have the exact target statement: {wanted}")
     if not faith.get("lost_case"):
         out.append("faithfulness.lost_case is missing (a hard configuration an easier story loses)")
     if not faith.get("tried"):
@@ -339,11 +424,15 @@ def start(problem: str, goal_id: int, attempt_id: str | None) -> dict[str, Any]:
                     return {"resumed": True, "story": doc, "summary": summary(doc)}
                 doc["revision"] += 1
                 _save(db, doc)
+                db.execute("COMMIT")
+                return {"ended": True, "story": doc, "summary": summary(doc)}
             count = db.execute(
                 "SELECT COUNT(*) AS n FROM stories WHERE problem = ?", (problem,)
             ).fetchone()["n"]
             if count >= MAX_STORIES:
                 raise ValueError(f"story budget used: {MAX_STORIES} stories per challenge")
+            if count and _load(db, problem, count)["status"] != "abandoned":
+                raise ValueError("a second story requires an abandoned first story")
             goal = board.live_goal(problem, goal_id, db)
             if goal["status"] != "open":
                 raise ValueError(f"goal {goal_id} is {goal['status']}; start on an open leaf")
@@ -399,7 +488,19 @@ def update(problem: str, story_no: int | None, revision: int | None, fields: dic
     def change(db: sqlite3.Connection, doc: dict[str, Any]) -> dict[str, Any]:
         if doc["frozen"]:
             raise ValueError("the mapping and statements are frozen; record checks only")
-        setting = " ".join(str((fields.get("story") or {}).get("setting") or "").lower().split())
+        for key, value in fields.items():
+            if key in {"target", "story", "obstacle", "faithfulness"}:
+                if not isinstance(value, dict):
+                    raise ValueError(f"{key} must be an object")
+            elif not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+                raise ValueError(f"{key} must be an array of objects")
+        for step in fields.get("lemmas", []):
+            if not isinstance(step.get("id"), str):
+                raise ValueError("every lemma step needs a string id")
+        setting_value = fields.get("story", {}).get("setting", "")
+        if not isinstance(setting_value, str):
+            raise ValueError("story.setting must be text")
+        setting = " ".join(setting_value.lower().split())
         if setting:
             for row in db.execute(
                 "SELECT story_no, doc FROM stories WHERE problem = ? AND story_no != ?",
@@ -407,10 +508,9 @@ def update(problem: str, story_no: int | None, revision: int | None, fields: dic
             ):
                 other = (json.loads(row["doc"]).get("story") or {}).get("setting") or ""
                 if " ".join(other.lower().split()) == setting:
-                    raise ValueError(f"duplicate idea: story {row['story_no']} used this setting")
+                    _end(doc, "abandoned", f"duplicate setting from story {row['story_no']}")
+                    return {"abandoned": True}
         if "target" in fields:
-            if not isinstance(fields["target"], dict):
-                raise ValueError("target must be an object")
             fixed = {k: doc["target"][k] for k in ("goal_statement", "informal", "ancestors")}
             fields["target"] = {**fields["target"], **fixed}
         doc.update(fields)
@@ -423,7 +523,10 @@ def freeze(problem: str, story_no: int | None, revision: int | None) -> dict[str
     def change(db: sqlite3.Connection, doc: dict[str, Any]) -> dict[str, Any]:
         if doc["frozen"]:
             return {"frozen": True}
-        problems = mapping_problems(db, doc)
+        try:
+            problems = mapping_problems(db, doc)
+        except (TypeError, AttributeError, KeyError):
+            problems = ["malformed stage fields; follow the field shapes in the contract"]
         if problems:
             doc["freeze_failures"] += 1
             if doc["freeze_failures"] >= MAX_FAILURES:
@@ -466,6 +569,9 @@ def check(
             raise ValueError(f"no step {step_id!r}")
         if step_id in _accepted(doc):
             return {"accepted": True, "already": True}
+        first = next(s for s in _steps(doc) if s["id"] not in _accepted(doc))
+        if first["id"] != step_id:
+            raise ValueError(f"check the first open step {first['id']} first")
         expected = _expected_deps(doc, step)
         if isinstance(expected, str):
             raise ValueError(f"step {step_id}: prerequisite {expected} has not passed")
@@ -484,7 +590,6 @@ def check(
 
         if lid is None and diagnostic:
             return fail(diagnostic)
-        row = None
         if lid is None:  # reconcile an earlier registration before re-registering
             rows = db.execute(
                 "SELECT id FROM lemmas WHERE problem = ? AND name = ? AND status = 'proved'",
@@ -499,25 +604,12 @@ def check(
                     " its lemma_id",
                 }
             lid = rows[0]["id"]
-        try:
-            row = board.lemma_row(lid, db)
-        except ValueError:
-            return fail(f"lemma {lid} does not exist", "rejected")
-        problems = []
-        if row["problem"] != problem:
-            problems.append(f"lemma {lid} belongs to {row['problem']}")
-        if row["status"] != "proved" or not row["lean_source"]:
-            problems.append(f"lemma {lid} is {row['status']}, not proved")
-        if row["name"] != step["name"]:
-            problems.append(f"lemma {lid} is named {row['name']!r}, not {step['name']!r}")
-        if board.normalize_goal(row["lean_statement"] or "") != board.normalize_goal(
-            step["statement"]
-        ):
-            problems.append(f"lemma {lid} was not checked against the step statement")
-        if sorted(row["deps"]) != sorted(expected):
-            problems.append(f"lemma {lid} uses {row['deps']}, the step needs {expected}")
-        if problems:
-            return fail("; ".join(problems), "rejected")
+        row = checked_row(db, problem, step, lid, expected)
+        if row is None:
+            message = f"lemma {lid} does not match the checked declaration, type or dependencies"
+            if lemma_id is None:
+                return {"accepted": False, "registered": False, "next": message + "; register it"}
+            return fail(message, "rejected")
         doc["checks"].append(
             {
                 **record,
@@ -540,10 +632,11 @@ def bridge(
         steps = _steps(doc)
         if not doc["frozen"] or not steps or steps[-1].get("id") not in _accepted(doc):
             raise ValueError("the bridge step is not checked yet")
-        failures = sum(1 for c in doc["checks"] if c["step_id"] == "bridge")
+        failures = sum(1 for c in doc["checks"] if c.get("kind") == "goal_tool")
         text = diagnostic or "the goal tool did not resolve the leaf"
         doc["checks"].append(
-            {"step_id": "bridge", "outcome": "failed", "diagnostic": text, "at": time.time()}
+            {"kind": "goal_tool", "step_id": None, "outcome": "failed", "diagnostic": text,
+             "at": time.time()}
         )
         doc["bridge"] = {"outcome": "failed", "diagnostic": text}
         if failures + 1 >= MAX_FAILURES:
@@ -568,26 +661,22 @@ def abandon(problem: str, story_no: int | None, revision: int | None, reason: st
     return _write(problem, story_no, revision, change)
 
 
-def stories(problem: str) -> list[dict[str, Any]]:
+def stories(problem: str, *, sources: bool = False) -> list[dict[str, Any]]:
     """Every story of a challenge, stale active ones ended first (board authoritative)."""
-    with closing(_begin()) as db:
-        try:
-            docs = [
-                json.loads(r["doc"])
-                for r in db.execute(
-                    "SELECT doc FROM stories WHERE problem = ? ORDER BY story_no", (problem,)
-                )
-            ]
-            for doc in docs:
-                if doc["status"] == "active":
-                    _refresh(db, doc)
-                    if doc["status"] != "active":
-                        doc["revision"] += 1
-                        _save(db, doc)
-            db.execute("COMMIT")
-        except BaseException:
-            db.execute("ROLLBACK")
-            raise
+    with closing(board.connect()) as db, db:
+        db.execute("BEGIN")
+        return _stories(db, problem, sources=sources)
+
+
+def _stories(db, problem, *, sources=False):
+    docs = [
+        _load(db, problem, row["story_no"], sources=sources)
+        for row in db.execute(
+            "SELECT story_no FROM stories WHERE problem = ? ORDER BY story_no", (problem,)
+        )
+    ]
+    for doc in docs:
+        _refresh(db, doc)
     return docs
 
 
@@ -613,15 +702,16 @@ def rank(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def export(problem: str, path: Path) -> dict[str, Any]:
     """Write the portable checkpoint `<Name>-stories.json` atomically; return summaries."""
-    docs = stories(problem)
-    data = {
-        "version": EXPORT_VERSION,
-        "challenge_id": problem,
-        "exported_at": time.time(),
-        "stories": docs,
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
-    return {"file": str(path), "stories": [summary(d) for d in docs]}
+    with closing(_begin()) as db, db:
+        docs = _stories(db, problem)
+        data = {
+            "version": EXPORT_VERSION,
+            "challenge_id": problem,
+            "exported_at": time.time(),
+            "stories": docs,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+        return {"file": str(path), "stories": [summary(d) for d in docs]}
