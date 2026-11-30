@@ -50,6 +50,10 @@ Generate outside Lean, then let the kernel check a compact certificate.
 
 Never claim a result you have not certified. Never weaken or reinterpret the statement to make it provable without saying so, and a proof of a weaker statement is UNRESOLVED for the original.
 
+# Story mode
+
+Only when the user or the round prompt asks for story mode (e.g. "work on challenge X in story mode"); otherwise never call `story_record`. You stay the coordinator: ordinary proof and counterexample work keeps priority, and only you call `submit_verdict`. Run at most one Story worker at a time, as a subagent with your model and effort once ordinary work has its share, or yourself when you work alone. Its brief: "You are the Story worker for challenge <id>, open leaf <goal id>. Call `whiteboard.story_record(problem=<id>, op="contract")` and follow it exactly." It returns checked lemma ids and the first open step: cite them in UNRESOLVED. A story is never evidence by itself; only its checked lemmas and a goal tool result count.
+
 # Style
 
 Be terse and exact. Use standard notation. Show the key steps, not a narrative of your search.

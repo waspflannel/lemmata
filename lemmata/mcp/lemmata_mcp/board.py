@@ -8,6 +8,7 @@ Three records:
   outcome that keeps `timed_out`, `no_witness_in_domain` and `lemma_refuted` apart.
 - goal tree: the proof state, rooted at `Claim`. Goals change state only through the lean
   server's goal tools, each step backed by a Lean-checked lemma; workers only read it.
+- stories (Story Mode, story.py): one revision-checked JSON document per story.
 """
 
 from __future__ import annotations
@@ -175,6 +176,19 @@ CREATE TABLE IF NOT EXISTS cert_registrations (
 CREATE UNIQUE INDEX IF NOT EXISTS dead_ends_provenance
   ON dead_ends (problem, attempt_id, group_key) WHERE attempt_id IS NOT NULL;
 """
+# Story Mode (story.py): one versioned JSON document per story; at most one active per problem.
+STORIES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS stories (
+  problem TEXT NOT NULL,
+  story_no INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  doc TEXT NOT NULL,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (problem, story_no)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS stories_active ON stories (problem) WHERE status = 'active';
+"""
 
 
 def connect() -> sqlite3.Connection:
@@ -193,6 +207,7 @@ def connect() -> sqlite3.Connection:
             with contextlib.suppress(sqlite3.OperationalError):
                 db.execute(f"ALTER TABLE dead_ends ADD COLUMN {column} {kind}")
     db.executescript(ATTEMPTS_SCHEMA)
+    db.executescript(STORIES_SCHEMA)
     _migrate_project_decls(db)
     return db
 
@@ -1038,7 +1053,8 @@ def lemma_update(
     """Claim, release or abandon a lemma, or change its deps/owner/Lean statement.
 
     `proved` is set only by the lean server's `register_lemma` (after a Lean check) and
-    `refuted` only by recorded coverage with outcome `lemma_refuted`.
+    `refuted` only by recorded coverage with outcome `lemma_refuted`. A proved lemma's
+    `lean_statement` is Lean-checked and cannot be changed here.
     """
     if status is not None and status not in WORKER_LEMMA_STATUSES:
         raise ValueError(f"workers may set status to {WORKER_LEMMA_STATUSES} only")
@@ -1055,8 +1071,14 @@ def lemma_update(
     if owner in SERVER_OWNERS:
         raise ValueError(f"owner {owner!r} is reserved for the lean server")
     refuse_goal_lemma(lemma_id)
-    if status is not None and lemma_row(lemma_id)["status"] == "proved":
+    proved = lemma_row(lemma_id)["status"] == "proved"
+    if status is not None and proved:
         raise ValueError(f"lemma {lemma_id} is proved; its status cannot change")
+    if lean_statement is not None and proved:
+        raise ValueError(
+            f"lemma {lemma_id} is proved; its lean_statement is the Lean-checked one"
+            " (register_lemma with lean_statement changes it)"
+        )
     update_lemma(lemma_id, **fields)
     return {"ok": True}
 
@@ -1231,6 +1253,54 @@ def dead_end_find(goal: str) -> list[dict[str, Any]]:
             "SELECT * FROM dead_ends WHERE goal_hash = ? ORDER BY created_at", (sha256(norm),)
         )
     )
+
+
+STORY_OPS = ("contract", "start", "read", "update", "freeze", "check", "bridge", "abandon")
+
+
+@server.tool()
+def story_record(
+    problem: str,
+    op: str,
+    story_no: int | None = None,
+    revision: int | None = None,
+    goal_id: int | None = None,
+    attempt_id: str | None = None,
+    fields: dict[str, Any] | None = None,
+    step_id: str | None = None,
+    lemma_id: int | None = None,
+    diagnostic: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Story Mode only (when story mode is requested); otherwise never call it.
+
+    `op="contract"` returns the Story worker's full stage contract: read it first. Then
+    `start(goal_id)`, `update(story_no, revision, fields)`, `freeze`, `check(step_id,
+    lemma_id | diagnostic)`, `bridge`, `abandon(reason)`, `read(story_no?)`. Every write after
+    `start` passes the current `revision`. A step counts as checked only against its proved
+    board lemma; this tool never changes a goal or a verdict.
+    """
+    from . import story
+
+    if op not in STORY_OPS:
+        raise ValueError(f"op must be one of {STORY_OPS}")
+    if op == "contract":
+        return {"contract": story.contract()}
+    if op == "start":
+        if goal_id is None:
+            raise ValueError("start needs goal_id (an open leaf)")
+        return story.start(problem, goal_id, attempt_id)
+    if op == "read":
+        return story.read(problem, story_no)
+    if op == "update":
+        return story.update(problem, story_no, revision, fields or {})
+    if op == "freeze":
+        return story.freeze(problem, story_no, revision)
+    if op == "check":
+        return story.check(problem, story_no, revision, step_id, lemma_id, diagnostic)
+    if op == "bridge":
+        return story.bridge(problem, story_no, revision, diagnostic)
+    return story.abandon(problem, story_no, revision, reason)
 
 
 @server.tool()

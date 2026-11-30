@@ -8,6 +8,8 @@ goals prompt <problem> --round N --brief                compact handoff, at most
 goals prompt <problem> --learn                          the Learn-page explanation prompt
 goals record-attempt <problem> --round N --log LOG --attempt-id ID [--timings FILE]
                                                         dead ends + stall from a round log
+goals stories <problem> [--out FILE]                    Story Mode summaries (one JSON line);
+                                                        --out also writes the checkpoint file
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from . import board, telemetry, verdict_server
+from . import board, story, telemetry, verdict_server
 
 DEFAULT_TEMPLATE = """\
 Round {round} on challenge {problem}. Frozen statement unchanged; same certificate rules.
@@ -522,6 +524,9 @@ def main(argv: list[str]) -> None:
     record.add_argument("--attempt-id", required=True)
     record.add_argument("--timings", type=Path)
     record.add_argument("--stall-calls", type=int, default=telemetry.DEFAULT_STALL_CALLS)
+    tales = commands.add_parser("stories")
+    tales.add_argument("problem")
+    tales.add_argument("--out", type=Path, help="write <Name>-stories.json atomically")
     args = parser.parse_args(argv)
     if args.command == "prompt" and not args.learn and args.round is None:
         parser.error("prompt needs --round N (or --learn)")
@@ -536,6 +541,13 @@ def main(argv: list[str]) -> None:
                 args.timings,
                 args.stall_calls,
             )
+            print(json.dumps(result, ensure_ascii=False))
+        elif args.command == "stories":
+            verdict_server._challenge(args.problem)
+            if args.out:
+                result = story.export(args.problem, args.out)
+            else:
+                result = {"stories": [story.summary(d) for d in story.stories(args.problem)]}
             print(json.dumps(result, ensure_ascii=False))
         elif args.command == "show":
             verdict_server._challenge(args.problem)

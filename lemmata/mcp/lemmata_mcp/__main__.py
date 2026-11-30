@@ -4,7 +4,7 @@ lemmata-mcp lean | library | compute | verdict | whiteboard | lean_lsp
 lemmata-mcp freeze spec.json          freeze a challenge (operator)
 lemmata-mcp lts {search,show,brief,import}  browse Left to Solve and import challenges
 lemmata-mcp triage <id> [--budget-s 120] [--json]  advisory pre-run check (operator)
-lemmata-mcp goals {show,snapshot,prompt,record-attempt}  goal-tree state, round prompts, attempts
+lemmata-mcp goals {show,snapshot,prompt,record-attempt,stories}  goal tree, prompts, attempts
 lemmata-mcp telemetry LOG [--timings FILE] [--attempt N]  per-attempt tool-call stats (JSON)
 lemmata-mcp campaign {init,claim,next,reserve,record,advance,status} RUN  budgeted queue
 lemmata-mcp lemmas {export,list,use}   cross-problem lemma modules (operator)

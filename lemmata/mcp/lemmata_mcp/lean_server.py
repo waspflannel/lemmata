@@ -798,14 +798,34 @@ def register_lemma(
     types = prepared["types"]
     if name is not None and lemma_id is None and name not in types:
         return _reject(f"`{name}` is not declared in code", declarations=sorted(types))
-    if lean_statement is not None:
-        target = name if name in types else list(types)[-1]
+    target = name if name in types else list(types)[-1]
+
+    def has_type(statement: str) -> bool:
         response = repl.command(
-            f"example : ({lean_statement}) := @{target}", 60, env=prepared["result"]["_env"]
+            f"example : ({statement}) := @{target}", 60, env=prepared["result"]["_env"]
         )
         errors = [m for m in response.get("messages", []) if m["severity"] == "error"]
-        if errors or "env" not in response:
-            return _reject(f"`{target}` does not have type lean_statement")
+        return not errors and "env" in response
+
+    if lean_statement is not None and not has_type(lean_statement):
+        return _reject(f"`{target}` does not have type lean_statement")
+    # A proved row carries only a Lean-checked lean_statement (Story Mode relies on it): an
+    # earlier unchecked one (from lemma_add) is checked now and dropped if it does not match.
+    checked = {lean_statement}
+    if lean_statement is None:
+        old = board.connect().execute(
+            "SELECT lean_statement FROM lemmas WHERE id = ?"
+            if lemma_id is not None
+            else "SELECT lean_statement FROM lemmas WHERE problem = ? AND name = ?",
+            (lemma_id,) if lemma_id is not None else (problem, name),
+        ).fetchone()
+        if old and old["lean_statement"]:
+            try:
+                _statement_guard(old["lean_statement"])
+                if has_type(old["lean_statement"]):
+                    checked.add(old["lean_statement"])
+            except ValueError:
+                pass
     deps = prepared["deps"]
     db = board.connect()
     created = False
@@ -830,6 +850,7 @@ def register_lemma(
                     row["lean_source"] == code
                     and row["deps"] == deps
                     and lean_statement in (None, row["lean_statement"])
+                    and row["lean_statement"] in checked
                     and informal in (None, row["statement"])
                 )
                 if same:
@@ -863,6 +884,8 @@ def register_lemma(
                 fields["statement"] = informal
             if lean_statement is not None:
                 fields["lean_statement"] = lean_statement
+            elif row["lean_statement"] not in checked:
+                fields["lean_statement"] = None
             if owner is not None:
                 fields["owner"] = owner
             board.update_lemma(lemma_id, db, **fields)

@@ -246,6 +246,45 @@ details.source > pre { margin-top: 0.35rem; }
   details.source > summary::before { transition: transform 120ms ease-out; }
 }
 
+/* Story Mode: a ledger, the story's action on the left, the Lean step it became on the right.
+   The status gutter repeats the proof tree's marks; the first gap is the one loud element. */
+.story { --st: var(--graphite); margin-top: 1.1rem; }
+.story.s-bridged { --st: var(--closed); }
+.story.s-active { --st: var(--open); }
+.story-head { margin: 0 0 0.6rem; font-size: 0.92rem; color: var(--graphite); }
+.story-head::before { content: ""; display: inline-block; width: 0.55rem; height: 0.55rem; margin-right: 0.5rem; border-radius: 50%; background: var(--st); vertical-align: 0.05em; }
+.setting { margin: 0 0 0.8rem; font-size: 1.2rem; line-height: 1.5; font-style: italic; max-width: 38rem; }
+.claims { list-style: none; margin: 0 0 1rem; padding: 0; max-width: 40rem; }
+.claims li { margin: 0.15rem 0; padding-left: 2.6rem; text-indent: -2.6rem; }
+.claims li.scenery { color: var(--graphite); }
+.sid { display: inline-block; min-width: 2.2rem; font-family: "JetBrains Mono", "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace; font-size: 0.75rem; color: var(--graphite); text-indent: 0; }
+.obstacle { margin: 0 0 1.2rem; padding: 0.15rem 0 0.15rem 1rem; border-left: 2px solid var(--refuted); max-width: 40rem; }
+.obstacle p { margin: 0 0 0.3rem; }
+.obstacle b { color: var(--refuted); }
+.ledger { list-style: none; margin: 0 0 1rem; padding: 0; border-top: 1px solid var(--rule); }
+.ledger .row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 1.2rem; padding: 0.75rem 0; border-bottom: 1px solid var(--rule); }
+.ledger .row { --st: var(--graphite); }
+.ledger .m-ok { --st: var(--closed); }
+.ledger .m-failed, .ledger .m-lost { --st: var(--refuted); }
+.tale p { margin: 0 0 0.35rem; font-size: 0.98rem; }
+.tale p:not(.why):not(.assume) { padding-left: 2.2rem; text-indent: -2.2rem; }
+.tale .why, .tale .assume { font-size: 0.88rem; color: var(--graphite); padding-left: 2.2rem; }
+.tale .assume { color: var(--flag); font-style: italic; }
+.step > * + * { margin-top: 0.4rem; }
+.step-head { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.45rem; }
+.step-head .mark { width: 1.2rem; }
+.step-head .sid { min-width: 0; }
+.step pre.statement { border-left: 2px solid color-mix(in srgb, var(--st) 60%, transparent); }
+.diag { margin: 0; font-size: 0.9rem; color: var(--refuted); overflow-wrap: anywhere; }
+.ledger .gap .step { margin: -0.35rem -0.6rem; padding: 0.35rem 0.6rem; border: 1.5px dashed var(--open); border-radius: 3px; background: color-mix(in srgb, var(--open) 7%, transparent); }
+.gap-note { margin: 0; font-size: 0.85rem; font-style: italic; color: var(--open); }
+.dict-wrap { overflow-x: auto; }
+table.dict { border-collapse: collapse; font-size: 0.88rem; width: 100%; margin-top: 0.35rem; }
+table.dict th { text-align: left; font-weight: 600; color: var(--graphite); }
+table.dict th, table.dict td { border-bottom: 1px solid var(--rule); padding: 0.3em 0.5em 0.3em 0; vertical-align: baseline; }
+details.attempt { margin-top: 1.4rem; border-top: 1px solid var(--rule); padding-top: 0.6rem; }
+details.attempt > summary { cursor: pointer; color: var(--graphite); font-size: 0.95rem; }
+
 footer {
   margin-top: 3rem;
   padding-top: 0.8rem;
@@ -260,6 +299,7 @@ footer {
   .goal > summary { grid-template-columns: 1.4rem 1fr; }
   .goal > summary .line { grid-column: 1 / -1; padding-left: 1.95rem; }
   .goal-body { margin-left: 0.6rem; padding-left: 0.8rem; }
+  .ledger .row { grid-template-columns: 1fr; gap: 0.5rem; }
 }
 @media print {
   body { background: none; }
@@ -292,6 +332,7 @@ footer {
 <div class="tree">{{tree}}</div>
 </section>
 
+{{story}}
 {{rounds}}
 <footer>Challenge <code>{{problem}}</code>. Page written {{generated}} by <code>lemmata-mcp learn</code>. Goal states are set only by Lean checks in the lean server; the explanation is the model's account of them.</footer>
 </main>

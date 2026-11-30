@@ -98,6 +98,7 @@ allowed_tools = [
   "mcp__whiteboard/dead_end_add",
   "mcp__whiteboard/dead_end_find",
   "mcp__whiteboard/coverage_add",
+  "mcp__whiteboard/story_record",
 ]
 
 # Subagents on: [agents] + multi_agent_v2 ([features].multi_agent is deprecated).
@@ -289,5 +290,5 @@ startup_timeout_sec = 120
 tool_timeout_sec = 60
 enabled_tools = [
   "goal_tree", "read", "lemma_add", "lemma_update", "dead_end_add", "dead_end_find",
-  "coverage_add",
+  "coverage_add", "story_record",
 ]
