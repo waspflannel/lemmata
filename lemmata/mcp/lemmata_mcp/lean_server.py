@@ -15,12 +15,12 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from . import board, cert_artifact, goal_proof, verdict_server
+from . import audit, board, cert_artifact, goal_proof, verdict_server
 from .cas import Sage, goal_equations, ideal_cofactors
 from .common import (
     _COMMENTS,
     _STRINGS,
-    STANDARD_AXIOMS,
+    ALLOWED_AXIOMS,
     WORK_PROJECT,
     scan_certificate,
     sha256,
@@ -238,7 +238,7 @@ def _check(
     ]
     names = _decl_names(code)
     axioms = _axioms(response["env"], names, timeout) if not errors else {}
-    bad_axioms = sorted({a for ax in axioms.values() if ax for a in ax} - set(STANDARD_AXIOMS))
+    bad_axioms = sorted({a for ax in axioms.values() if ax for a in ax} - set(ALLOWED_AXIOMS))
     result: dict[str, Any] = {
         # A declaration whose axioms could not be read is not known to be clean.
         "ok": not errors and not sorries and not bad_axioms and None not in axioms.values(),
@@ -727,6 +727,22 @@ def prepare_checked(
     return {"deps": deps, "dep_hashes": hashes, "types": types, "result": result}, None
 
 
+def _replay(
+    problem: str, deps: list[int], code: str, names: list[str], pins: dict[str, str]
+) -> dict[str, Any]:
+    """Check 1 outside the warm REPL (audit.replay): `code` after the frozen prefix and the
+    sources of `deps`, rebuilt in a fresh project, kernel-replayed by leanchecker, axioms of
+    `names` audited and each pinned statement checked against its declaration."""
+    try:
+        c = verdict_server._challenge(problem)
+    except ValueError:  # not a frozen challenge (smoke tests)
+        c = None
+    prefix = verdict_server._prefix(c) if c else None
+    chain = board.lemma_chain(deps) if deps else []
+    sources = board.lemma_sources(chain, prefix) if chain else ""
+    return audit.replay(c, f"{sources}\n\n{code}" if sources else code, names, pins)
+
+
 def revalidate(db: Any, prepared: dict[str, Any]) -> None:
     """Inside the write transaction: the dependency sources are still the checked ones."""
     for dep, digest in prepared["dep_hashes"].items():
@@ -808,6 +824,10 @@ def register_lemma(
         errors = [m for m in response.get("messages", []) if m["severity"] == "error"]
         if errors or "env" not in response:
             return _reject(f"`{target}` does not have type lean_statement")
+    pins = {target: lean_statement} if target is not None and lean_statement is not None else {}
+    checks = _replay(problem, prepared["deps"], code, list(types), pins)
+    if not checks["passed"]:
+        return _reject(f"fresh replay failed: {checks['reason']}", checks=checks)
 
     def attest(db: sqlite3.Connection, lid: int, proof_ref: str) -> None:
         if lean_statement is not None and target == name:
@@ -852,6 +872,7 @@ def register_lemma(
                         "proof_ref": row["proof_ref"],
                         "declarations": types,
                         "created": False,
+                        "checks": audit.summary(checks),
                     }
                 users = [
                     r["id"]
@@ -878,7 +899,7 @@ def register_lemma(
             if owner is not None:
                 fields["owner"] = owner
             board.update_lemma(lemma_id, db, **fields)
-        ref = board.record_proved_lemma(lemma_id, code, types, db)
+        ref = board.record_proved_lemma(lemma_id, code, types, db, checks)
         db.execute("DELETE FROM checked_statements WHERE lemma_id = ?", (lemma_id,))
         attest(db, lemma_id, f"lean:{ref}")
         db.execute("COMMIT")
@@ -894,6 +915,7 @@ def register_lemma(
         "proof_ref": f"lean:{ref}",
         "declarations": types,
         "created": created,
+        "checks": audit.summary(checks),
     }
 
 
@@ -1009,6 +1031,16 @@ def register_certificate(artifact: str, timeout_s: int = 120) -> dict[str, Any]:
         if not stage["types"] or set(stage["types"]) != set(_decl_names(stage["source"])):
             reason = "incomplete declaration types"
             return {"registered": False, "stage": "check", "reason": reason}
+    checks = _replay(
+        problem,
+        dep_ids,
+        "\n\n".join(stage["source"] for stage in staged),
+        [name for stage in staged for name in stage["types"]],
+        {},
+    )
+    if not checks["passed"]:
+        reason = f"fresh replay failed: {checks['reason']}"
+        return {"registered": False, "stage": "replay", "reason": cert_artifact.redact(reason)}
 
     rows = [
         (f"{name}_header", f"certificate_table {name}: decoder, checker loop, soundness", []),
@@ -1057,7 +1089,7 @@ def register_certificate(artifact: str, timeout_s: int = 120) -> dict[str, Any]:
             lemma_id = board.add_lemma(
                 problem, row_name, statement, None, deps, board.CERT_OWNER, db
             )
-            board.record_proved_lemma(lemma_id, stage["source"], stage["types"], db)
+            board.record_proved_lemma(lemma_id, stage["source"], stage["types"], db, checks)
             ids.append(lemma_id)
         db.execute(
             "INSERT INTO cert_registrations VALUES (?, ?, ?, ?, ?, ?)",
@@ -1124,7 +1156,7 @@ def _kimina_result(code: str, result: dict[str, Any], names: list[str]) -> dict[
         {"line": s["pos"]["line"] - offset, "col": s["pos"]["column"], "goal": s["goal"]}
         for s in response.get("sorries", [])
     ]
-    bad = sorted({a for ax in axioms.values() if ax for a in ax} - set(STANDARD_AXIOMS))
+    bad = sorted({a for ax in axioms.values() if ax for a in ax} - set(ALLOWED_AXIOMS))
     return {
         "ok": not errors and not sorries and not bad and None not in axioms.values(),
         "errors": errors,
@@ -1224,15 +1256,36 @@ def _goal_context(problem: str, goal_id: int) -> tuple[str, dict[str, Any]]:
     return verdict_server._prefix(challenge), board.live_goal(problem, goal_id)
 
 
+def _replay_goal_lemmas(problem: str, lemmas: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Replay checked goal lemmas together (audit.replay), each pinned to its composed
+    statement; the record goes to every lemma. Returns a rejection, or None."""
+    deps = list(dict.fromkeys(d for lemma in lemmas for d in lemma["deps"]))
+    checks = _replay(
+        problem,
+        deps,
+        "\n\n".join(lemma["source"] for lemma in lemmas),
+        [name for lemma in lemmas for name in lemma["types"]],
+        {lemma["name"]: lemma["statement"] for lemma in lemmas},
+    )
+    for lemma in lemmas:
+        lemma["checks"] = checks
+    if checks["passed"]:
+        return None
+    return {"reason": f"fresh replay failed: {checks['reason']}", "checks": checks}
+
+
 def _goal_lemma(
+    problem: str,
     prefix: str,
     name: str,
     statement: str,
     proof: str,
     use_lemmas: list[int] | None,
     timeout: float,
+    replay: bool = True,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Check `theorem name : statement := proof` after the prefix and `use_lemmas`.
+    """Check `theorem name : statement := proof` after the prefix and `use_lemmas`, then
+    (with `replay`) replay it in a fresh process; `goal_split` replays its lemmas together.
 
     Returns (lemma record for the board, None) when it fully checks, else (None, rejection).
     The proof must add no declaration of its own: only `name` may be declared, and it is
@@ -1259,6 +1312,8 @@ def _goal_lemma(
         "deps": list(use_lemmas or []),
         "types": _decl_types(result),
     }
+    if replay and (rejection := _replay_goal_lemmas(problem, [lemma])):
+        return None, rejection
     return lemma, None
 
 
@@ -1334,6 +1389,7 @@ def _propagate_closed(
         parts = [split_lemma_id, *(c["lemma_id"] for c in edge["children"])]
         proof = " ".join(board.lemma_row(lemma_id)["name"] for lemma_id in parts)
         lemma, rejection = _goal_lemma(
+            problem,
             prefix,
             f"goal_{parent['id']}_closed",
             parent["lean_statement"],
@@ -1363,6 +1419,7 @@ def _propagate_refuted(
         if weak_id is not None:
             weak, child = board.lemma_row(weak_id)["name"], board.lemma_row(lemma_id)["name"]
             lemma, rejection = _goal_lemma(
+                problem,
                 prefix,
                 f"goal_{parent['id']}_refuted",
                 f"¬ ({parent['lean_statement']})",
@@ -1423,31 +1480,37 @@ def goal_split(
     n = board.split_count(goal_id) + 1
     target = goal["lean_statement"]
     split_lemma, rejection = _goal_lemma(
+        problem,
         prefix,
         f"goal_{goal_id}_split{n}",
         " → ".join(f"({s})" for s in [*statements, target]),
         proof,
         use_lemmas,
         timeout_s,
+        replay=False,
     )
-    if rejection:
-        return {"split": False, **rejection}
+    if rejection or split_lemma is None:
+        return {"split": False, **(rejection or {})}
     weak_lemmas: list[dict[str, Any] | None] = []
     for i, (statement, weak_proof) in enumerate(zip(statements, weaken, strict=True), 1):
         if weak_proof is None:
             weak_lemmas.append(None)
             continue
         lemma, rejection = _goal_lemma(
+            problem,
             prefix,
             f"goal_{goal_id}_weak{n}_{i}",
             f"({target}) → ({statement})",
             weak_proof,
             use_lemmas,
             timeout_s,
+            replay=False,
         )
         if rejection:
             return {"split": False, "child": i, **rejection}
         weak_lemmas.append(lemma)
+    if rejection := _replay_goal_lemmas(problem, [split_lemma, *filter(None, weak_lemmas)]):
+        return {"split": False, **rejection}
     relation, reason = _classify(prefix, goal, statements, weak_lemmas, use_lemmas)
     flag = relation if relation in ("restatement", "strengthening") else None
     rows = board.add_split(problem, goal_id, relation, flag, children, split_lemma, weak_lemmas, n)
@@ -1477,7 +1540,13 @@ def goal_close(
     """
     prefix, goal = _goal_context(problem, goal_id)
     lemma, rejection = _goal_lemma(
-        prefix, f"goal_{goal_id}_closed", goal["lean_statement"], proof, use_lemmas, timeout_s
+        problem,
+        prefix,
+        f"goal_{goal_id}_closed",
+        goal["lean_statement"],
+        proof,
+        use_lemmas,
+        timeout_s,
     )
     if rejection:
         return {"closed": [], **rejection}
@@ -1508,6 +1577,7 @@ def goal_refute(
     """
     prefix, goal = _goal_context(problem, goal_id)
     lemma, rejection = _goal_lemma(
+        problem,
         prefix,
         f"goal_{goal_id}_refuted",
         f"¬ ({goal['lean_statement']})",

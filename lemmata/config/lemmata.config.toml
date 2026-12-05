@@ -101,6 +101,30 @@ allowed_tools = [
   "mcp__whiteboard/story_record",
 ]
 
+# Proof checks before a lemma counts as proved or a verdict is accepted (lemmata_mcp/audit.py).
+# The WSL servers read this table from the checkout; Codex only validates the keys. Every
+# certificate also passes the text rules (no sorry/axiom/unsafe/opaque, no macros, notation,
+# instances, run_cmd, implemented_by or check-disabling options).
+[lemmata.checks]
+replay_lemmas = true        # leanchecker replay + axiom audit + pinned statements, fresh process
+native_decide = "reject"    # "allow" trusts the compiler (permits Lean.ofReduceBool)
+witness_needs_lean = true   # witness DISPROVED also needs a comparator-checked claim_neg
+replay_timeout_s = 1800     # per replay step
+
+# Cheap pass on the open goals before each round (`lemmata-mcp goals cheap`, cheap_pass.py).
+# Skip it for one run with `rounds.cmd -NoCheapPass`. It never counts toward progress or stalls.
+[lemmata.cheap_pass]
+enabled = true
+budget_s = 600              # whole pass
+max_goals = 6
+tactics = ["decide", "omega", "norm_num", "simp", "positivity", "linarith", "nlinarith", "aesop"]
+tactic_timeout_s = 20
+smt = true                  # z3, when the venv has z3-solver
+smt_timeout_s = 10
+brute_force = true          # small-value search over the translated statement
+brute_force_points = 200000
+brute_force_s = 60
+
 # Subagents on: [agents] + multi_agent_v2 ([features].multi_agent is deprecated).
 [agents]
 enabled = true

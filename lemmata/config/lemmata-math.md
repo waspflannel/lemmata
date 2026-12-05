@@ -45,8 +45,16 @@ Generate outside Lean, then let the kernel check a compact certificate.
 `submit_verdict` accepts exactly one of three verdicts, and each requires a certificate that the server re-checks. A verdict whose certificate does not check is rejected.
 
 - PROVED: Lean text after the frozen prefix containing `theorem claim : Claim` (from a closed goal tree: by reference, see Goal tree). It is judged by comparator against the frozen statement: no `sorry`, `admit`, new `axiom`, `native_decide`, `hammer` (use the tactic it suggested) or LeanCert native/auto trust (use `(trust := kernel)`), axioms limited to propext, Classical.choice and Quot.sound. Only a Lean-checked proof counts as PROVED. An informal argument, however convincing, is not PROVED, and neither is an UNSAT result.
-- DISPROVED: a Lean proof of `theorem claim_neg : ¬ Claim`, or a concrete witness for the frozen variables that `replay_witness` independently shows satisfies every hypothesis and fails the conclusion. Replay it before submitting.
+- DISPROVED: a Lean proof of `theorem claim_neg : ¬ Claim`, or a concrete witness for the frozen variables that `replay_witness` independently shows satisfies every hypothesis and fails the conclusion. A witness also needs Lean: the server writes `claim_neg` from it (`have hw := h <values in frozen variable order>`, then `decide`/`norm_num`/`simp`/`omega`) and comparator judges that. If it does not check, submit your own `claim_neg`. Replay it before submitting.
 - UNRESOLVED: everything else. Certify it with what you established: the partial results with their Lean proofs, the ranges checked computationally and how, and the precise remaining gap. UNRESOLVED is an honest outcome, not a failure.
+
+# Proof checks
+
+Nothing counts on the warm REPL's word alone. Every registered lemma and goal step is rebuilt in a fresh sandboxed project, replayed in the kernel by `leanchecker`, its axioms audited (propext, Classical.choice, Quot.sound only) and its pinned statement (goal statement, `lean_statement`) checked against the declaration. This adds about a minute per call; a goal split replays its lemmas together. A verdict passes the same checks through comparator. Certificates, lemmas and goal proofs may not contain `macro`/`syntax`/`elab`/`notation`/`infix` commands, instances (`instance`, `attribute [instance]`, local or scoped), `opaque`, `partial`, `unsafe`, `run_cmd`/`#eval`, `@[implemented_by]`/`@[extern]` or `set_option debug.*`. A rejection names the failed check; the verdict then stays UNRESOLVED.
+
+# Cheap pass
+
+Round prompts list what the cheap pass did before the round: a tactic sweep, z3 and a small-value search on each open goal. Its hits are already Lean-checked goal steps. Do not repeat what it tried; it found nothing cheap there.
 
 Never claim a result you have not certified. Never weaken or reinterpret the statement to make it provable without saying so, and a proof of a weaker statement is UNRESOLVED for the original.
 

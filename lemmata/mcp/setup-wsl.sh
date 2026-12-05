@@ -170,7 +170,7 @@ step_nauty() {
 
 step_venv() {
   [ -x "$H/venv/bin/python" ] || uv venv -q -p 3.12 "$H/venv"
-  VIRTUAL_ENV="$H/venv" uv pip install -q -e "$MCP_DIR"
+  VIRTUAL_ENV="$H/venv" uv pip install -q -e "$MCP_DIR[smt]"  # [smt]: z3 for the cheap pass
   # Launcher for MCP clients: fixed PATH, no login shell (its output would corrupt stdio).
   cat > "$H/bin/lemmata-mcp" <<EOF
 #!/bin/sh

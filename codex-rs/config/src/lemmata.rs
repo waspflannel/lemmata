@@ -25,6 +25,54 @@ pub struct LemmataToml {
     /// Hard tool allowlist used in lemmata mode. Entries are `name` or `namespace/name`
     /// (for example `mcp__lemmata/lean_check` or `web/run`). Missing means no tools.
     pub allowed_tools: Option<Vec<String>>,
+    /// Proof checks before a lemma counts as proved or a verdict is accepted. Read by the
+    /// lemmata math servers (`lemmata_mcp.audit`); Codex only validates the keys.
+    pub checks: Option<LemmataChecksToml>,
+    /// Bounded tactic/SMT/brute-force pass on open goals before each round. Read by
+    /// `lemmata-mcp goals cheap`; Codex only validates the keys.
+    pub cheap_pass: Option<LemmataCheapPassToml>,
+}
+
+/// `[lemmata.checks]`. Unset keys take the math servers' defaults (the strict ones).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct LemmataChecksToml {
+    /// Replay every proved lemma with leanchecker in a fresh sandboxed project (default true).
+    pub replay_lemmas: Option<bool>,
+    /// `reject` (default) or `allow`: whether native_decide (`Lean.ofReduceBool`) may certify.
+    pub native_decide: Option<String>,
+    /// A witness DISPROVED also needs a comparator-checked `claim_neg` (default true).
+    pub witness_needs_lean: Option<bool>,
+    /// Time limit of each replay step, in seconds (default 1800).
+    pub replay_timeout_s: Option<u64>,
+}
+
+/// `[lemmata.cheap_pass]`. Unset keys take the math servers' defaults.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct LemmataCheapPassToml {
+    /// Run the pass before each round (default true; `rounds.ps1 -NoCheapPass` skips it).
+    pub enabled: Option<bool>,
+    /// Total time for one pass, in seconds (default 600).
+    pub budget_s: Option<u64>,
+    /// Open goals tried per pass (default 6).
+    pub max_goals: Option<u64>,
+    /// Lean tactics tried one at a time on each goal.
+    pub tactics: Option<Vec<String>>,
+    /// Time limit per tactic, in seconds (default 20).
+    pub tactic_timeout_s: Option<u64>,
+    /// Try z3 when the Python `z3` module is installed (default true).
+    pub smt: Option<bool>,
+    /// z3 time limit per goal, in seconds (default 10).
+    pub smt_timeout_s: Option<u64>,
+    /// Small-value search over the translated statement (default true).
+    pub brute_force: Option<bool>,
+    /// Points evaluated per goal (default 200000).
+    pub brute_force_points: Option<u64>,
+    /// Brute-force time limit per goal, in seconds (default 60).
+    pub brute_force_s: Option<u64>,
 }
 
 impl LemmataToml {

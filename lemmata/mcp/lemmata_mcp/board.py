@@ -194,6 +194,28 @@ CREATE TABLE IF NOT EXISTS stories (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS stories_active ON stories (problem) WHERE status = 'active';
 """
+# Verdict hardening (audit.py): the check record of each proved lemma, and what the cheap pass
+# before each round tried on which goal (cheap_pass.py).
+HARDENING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lemma_checks (
+  lemma_id INTEGER PRIMARY KEY REFERENCES lemmas(id),
+  record TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cheap_pass (
+  id INTEGER PRIMARY KEY,
+  problem TEXT NOT NULL,
+  round INTEGER,
+  goal_id INTEGER NOT NULL,
+  stmt_hash TEXT NOT NULL,
+  settings_sha TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cheap_pass_goal ON cheap_pass (problem, stmt_hash, settings_sha);
+"""
 
 
 def connect() -> sqlite3.Connection:
@@ -213,6 +235,7 @@ def connect() -> sqlite3.Connection:
                 db.execute(f"ALTER TABLE dead_ends ADD COLUMN {column} {kind}")
     db.executescript(ATTEMPTS_SCHEMA)
     db.executescript(STORIES_SCHEMA)
+    db.executescript(HARDENING_SCHEMA)
     _migrate_project_decls(db)
     return db
 
@@ -337,11 +360,18 @@ def record_proved_lemma(
     source: str,
     decl_types: dict[str, str],
     db: sqlite3.Connection | None = None,
+    checks: dict[str, Any] | None = None,
 ) -> str:
-    """Called by the lean server after it checked `source` (no sorry, standard axioms)."""
+    """Called by the lean server after it checked `source` (no sorry, standard axioms) and,
+    with `checks`, replayed it (audit.replay): the record of which checks ran and passed."""
     db = db or connect()
     ref = sha256(source)
     update_lemma(lemma_id, db, status="proved", proof_ref=f"lean:{ref}", lean_source=source)
+    db.execute("DELETE FROM lemma_checks WHERE lemma_id = ?", (lemma_id,))
+    if checks is not None:
+        db.execute(
+            "INSERT INTO lemma_checks VALUES (?, ?, ?)", (lemma_id, json.dumps(checks), time.time())
+        )
     # Only this lemma's own index rows change; a stale declaration of an older source goes.
     db.execute("DELETE FROM project_decls WHERE lemma_id = ?", (lemma_id,))
     for name, type_ in decl_types.items():
@@ -691,8 +721,18 @@ def _insert_checked_lemma(db: sqlite3.Connection, problem: str, lemma: dict[str,
         GOAL_OWNER,
         db,
     )
-    record_proved_lemma(lemma_id, lemma["source"], lemma["types"], db)
+    record_proved_lemma(lemma_id, lemma["source"], lemma["types"], db, lemma.get("checks"))
     return lemma_id
+
+
+def lemma_checks(lemma_id: int) -> dict[str, Any] | None:
+    """The check record stored when the lemma was last proved (None before hardening)."""
+    row = (
+        connect()
+        .execute("SELECT record FROM lemma_checks WHERE lemma_id = ?", (lemma_id,))
+        .fetchone()
+    )
+    return json.loads(row["record"]) if row else None
 
 
 def _transaction(problem: str, goal_id: int, statuses: tuple[str, ...]):

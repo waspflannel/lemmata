@@ -24,6 +24,8 @@ mod host_name;
 mod in_app_browser_requirements;
 mod key_aliases;
 mod lemmata;
+pub use lemmata::LemmataCheapPassToml;
+pub use lemmata::LemmataChecksToml;
 pub use lemmata::LemmataToml;
 pub mod loader;
 mod marketplace_edit;

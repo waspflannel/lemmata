@@ -2918,6 +2918,93 @@
     "LegacyAppPathString": {
       "type": "string"
     },
+    "LemmataCheapPassToml": {
+      "additionalProperties": false,
+      "description": "`[lemmata.cheap_pass]`. Unset keys take the math servers' defaults.",
+      "properties": {
+        "brute_force": {
+          "description": "Small-value search over the translated statement (default true).",
+          "type": "boolean"
+        },
+        "brute_force_points": {
+          "description": "Points evaluated per goal (default 200000).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "brute_force_s": {
+          "description": "Brute-force time limit per goal, in seconds (default 60).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "budget_s": {
+          "description": "Total time for one pass, in seconds (default 600).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "enabled": {
+          "description": "Run the pass before each round (default true; `rounds.ps1 -NoCheapPass` skips it).",
+          "type": "boolean"
+        },
+        "max_goals": {
+          "description": "Open goals tried per pass (default 6).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "smt": {
+          "description": "Try z3 when the Python `z3` module is installed (default true).",
+          "type": "boolean"
+        },
+        "smt_timeout_s": {
+          "description": "z3 time limit per goal, in seconds (default 10).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "tactic_timeout_s": {
+          "description": "Time limit per tactic, in seconds (default 20).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "tactics": {
+          "description": "Lean tactics tried one at a time on each goal.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "LemmataChecksToml": {
+      "additionalProperties": false,
+      "description": "`[lemmata.checks]`. Unset keys take the math servers' defaults (the strict ones).",
+      "properties": {
+        "native_decide": {
+          "description": "`reject` (default) or `allow`: whether native_decide (`Lean.ofReduceBool`) may certify.",
+          "type": "string"
+        },
+        "replay_lemmas": {
+          "description": "Replay every proved lemma with leanchecker in a fresh sandboxed project (default true).",
+          "type": "boolean"
+        },
+        "replay_timeout_s": {
+          "description": "Time limit of each replay step, in seconds (default 1800).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "witness_needs_lean": {
+          "description": "A witness DISPROVED also needs a comparator-checked `claim_neg` (default true).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "LemmataToml": {
       "additionalProperties": false,
       "description": "`[lemmata]` table in `config.toml`.",
@@ -2928,6 +3015,22 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "cheap_pass": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LemmataCheapPassToml"
+            }
+          ],
+          "description": "Bounded tactic/SMT/brute-force pass on open goals before each round. Read by `lemmata-mcp goals cheap`; Codex only validates the keys."
+        },
+        "checks": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LemmataChecksToml"
+            }
+          ],
+          "description": "Proof checks before a lemma counts as proved or a verdict is accepted. Read by the lemmata math servers (`lemmata_mcp.audit`); Codex only validates the keys."
         },
         "mode": {
           "default": false,
