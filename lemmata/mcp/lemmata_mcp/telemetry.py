@@ -356,7 +356,7 @@ def parse_attempt(
         call = calls[item_id]
         if call["status"] == "unfinished":
             continue
-        if call["server"] == "whiteboard" and call["tool"] == "story_record":
+        if call["server"] == "whiteboard" and call["tool"] in ("story_record", "proof_gap"):
             continue
         moved = transition(call)
         if call["server"] == "lean" and call["tool"].startswith("goal_") and moved is None:

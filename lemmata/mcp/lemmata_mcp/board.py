@@ -176,7 +176,7 @@ CREATE TABLE IF NOT EXISTS cert_registrations (
 CREATE UNIQUE INDEX IF NOT EXISTS dead_ends_provenance
   ON dead_ends (problem, attempt_id, group_key) WHERE attempt_id IS NOT NULL;
 """
-# Story Mode (story.py): one versioned JSON document per story; at most one active per problem.
+# One active story per assigned scenario. Historical documents use the unnamed scenario.
 STORIES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS checked_statements (
   lemma_id INTEGER PRIMARY KEY,
@@ -192,7 +192,9 @@ CREATE TABLE IF NOT EXISTS stories (
   updated_at REAL NOT NULL,
   PRIMARY KEY (problem, story_no)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS stories_active ON stories (problem) WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS stories_active_scenario ON stories
+  (problem, COALESCE(json_extract(doc, '$.scenario'), '')) WHERE status = 'active';
+DROP INDEX IF EXISTS stories_active;
 """
 
 
@@ -419,10 +421,12 @@ def add_coverage(
     witness: Any = None,
     artifact: str | None = None,
     owner: str | None = None,
+    *,
+    mark_refuted: bool = True,
 ) -> int:
     if outcome not in COVERAGE_OUTCOMES:
         raise ValueError(f"outcome must be one of {COVERAGE_OUTCOMES}")
-    if outcome == "lemma_refuted" and lemma_id is not None:
+    if mark_refuted and outcome == "lemma_refuted" and lemma_id is not None:
         refuse_goal_lemma(lemma_id)
         if lemma_row(lemma_id)["status"] == "proved":
             raise ValueError(f"lemma {lemma_id} is proved and cannot be refuted")
@@ -447,7 +451,7 @@ def add_coverage(
             time.time(),
         ),
     )
-    if outcome == "lemma_refuted" and lemma_id is not None:
+    if mark_refuted and outcome == "lemma_refuted" and lemma_id is not None:
         update_lemma(lemma_id, status="refuted", proof_ref=f"coverage:{cur.lastrowid}")
     return int(cur.lastrowid or 0)
 
@@ -810,14 +814,14 @@ def root_goal(problem: str, db: sqlite3.Connection | None = None) -> dict[str, A
     return dict(row) if row else None
 
 
-def goal_tree(problem: str) -> dict[str, Any]:
+def goal_tree(problem: str, db: sqlite3.Connection | None = None) -> dict[str, Any]:
     """The live tree from the root (statements truncated, dead splits as ids only), plus
     stats: open leaves and their complexity in the live tree; closed, refuted, flagged goals
     and case splits counted over all goals ever recorded (so they never go down). Only the
     root and children of `case` splits (live or dead) count as closed or refuted: resolving
     a goal under a `reduction` split (e.g. closing `True`) is not progress. `open_leaf_ids`
     lists the open leaves counted in the stats."""
-    db = connect()
+    db = db or connect()
     goals = {
         r["id"]: dict(r) for r in db.execute("SELECT * FROM goals WHERE problem = ?", (problem,))
     }
@@ -1030,6 +1034,101 @@ def goal_tree_tool(problem: str) -> dict[str, Any]:
 
     ensure_root(problem, _challenge(problem)["title"])
     return goal_tree(problem)
+
+
+@server.tool()
+def proof_gap(
+    problem: str, previous: str | None = None, proposed_statement: str | None = None
+) -> dict[str, Any]:
+    """Read the live obligations and recent evidence. Pass the last checkpoint after a
+    batch of calls and optionally the Lean statement of the proposed next lemma.
+    Restatement detection is textual; recommendations never change the proof tree.
+    """
+    from . import story
+    from .verdict_server import _challenge
+
+    challenge = _challenge(problem)
+    root = ensure_root(problem, challenge["title"])
+    with closing(connect()) as db:
+        db.execute("BEGIN")
+        tree = goal_tree(problem, db)
+        live = set(tree["open_leaf_ids"])
+        rows = db.execute(
+            "SELECT id,lean_statement,flag FROM goals WHERE problem=? ORDER BY id", (problem,)
+        ).fetchall()
+        leaves = [dict(r) for r in rows if r["id"] in live]
+        statements = {r["id"]: normalize_goal(r["lean_statement"]) for r in rows}
+
+        def matches(statement: str, goal_id: int) -> bool:
+            proposed = normalize_goal(statement)
+            return proposed == statements.get(goal_id) or (
+                goal_id == root and proposed == normalize_goal(challenge["claim"])
+            )
+
+        checkpoint = sha256(json.dumps([problem, tree["root"]["status"], sorted(live)]))
+        repeats = [
+            r["id"] for r in leaves if proposed_statement and matches(proposed_statement, r["id"])
+        ]
+        steps = []
+        for row in db.execute(
+            "SELECT doc FROM stories WHERE problem=? AND status='active' ORDER BY story_no",
+            (problem,),
+        ):
+            s = story.summary(json.loads(row["doc"]))
+            step = s["first_open"]
+            if step:
+                anchor = s["goal_id"]
+                steps.append(
+                    {
+                        "story": s["story_no"],
+                        "scenario": s["scenario"],
+                        "goal_id": anchor,
+                        **step,
+                        "repeats_anchor": matches(step["statement"] or "", anchor),
+                    }
+                )
+        latest = db.execute(
+            "SELECT id,name,statement,lean_statement FROM lemmas WHERE problem=? "
+            "AND status='proved' ORDER BY updated_at DESC,id DESC LIMIT 1",
+            (problem,),
+        ).fetchone()
+        dead = db.execute(
+            "SELECT id,goal,outcome,note,tactics FROM dead_ends WHERE problem=? "
+            "ORDER BY id DESC LIMIT 1",
+            (problem,),
+        ).fetchone()
+        counterexample = db.execute(
+            "SELECT id,lemma_id,generator,witness,json_extract(bounds,'$.source') AS source, "
+            "json_extract(bounds,'$.predicate_sha') AS predicate_sha FROM coverage WHERE problem=? "
+            "AND outcome='lemma_refuted' AND witness IS NOT NULL AND witness != 'null' "
+            "ORDER BY id DESC LIMIT 1",
+            (problem,),
+        ).fetchone()
+    changed = None if previous is None else previous != checkpoint
+    if not leaves:
+        advice = "Check the root certificate and verdict."
+    elif repeats or any(s["repeats_anchor"] for s in steps):
+        advice = "A proposed step repeats its goal. Identify the missing implication or test it."
+    elif changed is False:
+        advice = "Frontier unchanged. Connect the latest evidence to an open implication or pivot."
+    else:
+        advice = "Choose an open implication and state what evidence would settle it."
+    witness = dict(counterexample) if counterexample else None
+    if witness:
+        # Large graphs and tables stay on the board under the coverage id.
+        witness["preview"] = witness.pop("witness")[:400]
+    return {
+        "claim": challenge["claim"],
+        "checkpoint": checkpoint,
+        "frontier_changed": changed,
+        "open_goals": leaves,
+        "proposed_repeats": repeats,
+        "story_steps": steps,
+        "advice": advice,
+        "latest_checked": dict(latest) if latest else None,
+        "latest_dead_end": {**dict(dead), "tactics": json.loads(dead["tactics"])} if dead else None,
+        "latest_counterexample": witness,
+    }
 
 
 @server.tool()
@@ -1275,11 +1374,13 @@ def story_record(
     lemma_id: int | None = None,
     diagnostic: str | None = None,
     reason: str | None = None,
+    scenario: str | None = None,
 ) -> dict[str, Any]:
     """Story Mode only (when story mode is requested); otherwise never call it.
 
     `op="contract"` returns the Story worker's full stage contract: read it first. Then
-    `start(goal_id)`, `update(story_no, revision, fields)`, `freeze`, `check(step_id,
+    `start(goal_id, scenario?)` resumes that worker's scenario. Then use
+    `update(story_no, revision, fields)`, `freeze`, `check(step_id,
     lemma_id | diagnostic)`, `bridge`, `abandon(reason)`, `read(story_no?)`. Every write after
     `start` passes the current `revision`. A step counts as checked only against its proved
     board lemma; this tool never changes a goal or a verdict.
@@ -1293,7 +1394,7 @@ def story_record(
     if op == "start":
         if goal_id is None:
             raise ValueError("start needs goal_id (an open leaf)")
-        return story.start(problem, goal_id, attempt_id)
+        return story.start(problem, goal_id, attempt_id, scenario)
     if op == "read":
         return story.read(problem, story_no)
     if op == "update":

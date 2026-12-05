@@ -80,6 +80,31 @@ def _record(
 
 
 @server.tool()
+def witness_search(
+    predicate: str | None = None,
+    variables: list[dict[str, Any]] | None = None,
+    max_bound: int | None = None,
+    cases: list[dict[str, Any]] | None = None,
+    timeout_s: int = 60,
+    problem: str | None = None,
+    lemma_id: int | None = None,
+    replay_only: bool = False,
+) -> dict[str, Any]:
+    """Find and independently replay a counterexample to an executable implication.
+
+    Supply deterministic Python hypotheses and conclusion returning booleans, or omit
+    both predicate and variables to use the frozen problem. max_bound sets an integer
+    box (int/nat/pos) or an exact vertex count for one graph6 variable. Alternatively
+    pass finite cases with one typed assignment each. no_witness_in_domain certifies
+    only the replayed finite scope. Pass problem to record coverage and reuse witnesses.
+    Set replay_only to recheck the scope from scratch without cached witnesses or heuristics.
+    """
+    from .witness import search
+
+    return search(predicate, variables, max_bound, cases, timeout_s, problem, lemma_id, replay_only)
+
+
+@server.tool()
 def enumerate(
     predicate: str,
     variables: list[dict[str, Any]],

@@ -44,8 +44,8 @@ With `mode = false` (the default) both patches are inert and the fork behaves li
 
 The allowlist is the real guarantee, not the feature flags. Some current models request code mode
 (`exec`/`wait`) and `request_user_input` from the model catalog even with `features.code_mode = false`,
-so with `mode = false` those tools still appear. The catalog also selects multi-agent v2 unless
-`[agents] enabled = false`, which both profiles set.
+so with `mode = false` those tools still appear. The prover profile enables multi-agent v2
+and allows its coordination tools for parallel proof work.
 
 Unknown keys in `[lemmata]` are a config error, so a typo cannot silently switch the guards off.
 
@@ -60,8 +60,8 @@ in the thread's working directory could override `[lemmata]`, and requirements c
 
 Write an entry as `name` for a plain tool (`web_search`, `update_plan`) or `namespace/name` for a
 namespaced one. MCP tools use the namespace `mcp__<server>`, so the `check` tool of server `lean` is
-`mcp__lean/check`; the standalone web search tool is `web/run`. Keep `allowed_tools` equal to the
-union of the servers' `enabled_tools`; both profiles do.
+`mcp__lean/check`; the standalone web search tool is `web/run`. The prover allowlist also
+includes the `collaboration` tools for assigning scenarios and receiving results.
 
 ## Running
 
@@ -178,15 +178,17 @@ accepts it, beside the ordinary proof and counterexample work. It works two ways
 C:\lemmata\lemmata\rounds.cmd -Challenge <id> -Name e699 -StoryMode -Learn
 ```
 
-or, in an ordinary lemmata chat, `Work on challenge <id> in story mode.` The flag only adds that
-request to each round prompt (first, brief, template or fallback), so both paths follow the
-same rules: the short Story mode section of `lemmata-math.md`, and the full stage contract the
+or, in an ordinary lemmata chat, `Work on challenge <id> in story mode.` Before a live Story
+Mode round, the runner refreshes outdated prover profile and instruction files from the checkout.
+The flag adds the story request to each round prompt (first, brief, template or fallback).
+Both paths use the Story mode section of `lemmata-math.md` and the full stage contract the
 Story worker loads with `whiteboard.story_record(problem, op="contract")`
 (`lemmata_mcp/story_contract.md`). The normal prompt stays compact.
 
-- **Caps.** The coordinator runs at most one Story worker at a time, inside the ordinary round
-  cap, after normal work has its share. At most two stories per challenge, one active; a second
-  one needs the first abandoned with a reason and a different setting. A story stops on a
+- **Caps.** The coordinator assigns distinct scenarios to parallel Story workers inside the
+  ordinary round cap. Each named scenario has two attempts per challenge, one active; a second
+  one needs a different setting and an abandoned or superseded first story. Splitting the
+  target keeps an active story anchored to the original statement. A story stops on a
   missing mapping after one revision, a failed step after one repair, a duplicate idea, a stale
   leaf or the round cap. No extra round is ever added for a story.
 - **Stages.** Anchor (exact leaf statement), story, dictionary, obstacle, solution, backwards
@@ -204,7 +206,7 @@ Story worker loads with `whiteboard.story_record(problem, op="contract")`
   runner runs `lemmata-mcp goals stories <id> --out` to write `<Name>-stories.json` atomically
   (the portable checkpoint; the whiteboard is authoritative), logs leaf, obstacle, checked/total
   and the first open step, and adds the summaries to the round's `run.jsonl` record. A killed
-  round leaves the story active: the next `op=start` returns it, `check` without a lemma id
+  round leaves the story active: the next `op=start` with the same scenario returns it, `check` without a lemma id
   adopts an already registered step, and work continues at the first open step. `-Resume` keeps
   the run's `-StoryMode` choice.
 - **Statuses.** `active` (in progress), `bridged` (the goal tool resolved the leaf through the
@@ -299,8 +301,8 @@ command, not an MCP tool, so workers never see its score.
 | `lean` | `check`, `portfolio`, `repair`, `register_lemma`, `step`, `batch_check`, `goal_split`, `goal_close`, `goal_refute`, `goal_certificate` | One warm leanprover-community/repl with `import Mathlib` (+ `Hammer`, `LeanCert.Tactic`) loaded once. Goals at each `sorry` and before each tactic, axioms per theorem, proof-state branching (`step`), bounded tactic portfolio (Duper, hammer, LeanCert kernel mode included), multi-attempt repair, batch checks (opt-in Kimina pool), sharing proved lemmas, and the goal tree: Lean-checked splits, closes and refutations of goals, and the certificate once the root is decided. |
 | `lean_lsp` | `lean_goal`, `lean_multi_attempt`, `lean_loogle`, ... (15 allowlisted) | lean-lsp-mcp on the work project, for files written by `check(save_as=...)`. Local Loogle only; network tools and `lean_build` are disabled; its REPL mode is off (the one warm REPL is `lean`'s). |
 | `library` | `search_decls`, `decl_info`, `formal_conjectures`, `oeis`, `pi_base`, `lmfdb` | FTS index over every Mathlib/Batteries/core declaration (full type, `import`, package revision) plus project-proved lemmas; Formal Conjectures at a pinned commit; OEIS from local data (HTTP fallback); pi-Base at a pinned commit with forward-chaining deduction; LMFDB read-only API (research profile only). |
-| `compute` | `enumerate`, `graph_search`, `local_search`, `sat_solve`, `sage`, `gap`, `pari`, `macaulay2`, `snappy`, `mace4`, `ideal_cofactors`, `interval_sign`, `exact_lp`, `sos_certificate`, `pslq`, `conjecture_mine`, `evolve`, `certificate_table` | Size-ordered symmetry-aware integer search with Plausible-style shrinking; geng graph search (or a saved graph6 list); simulated annealing; CaDiCaL + DRAT-trim; warm Sage worker (also SnapPy); GAP + SmallGrp, PARI/GP, Macaulay2 and Mace4 CLIs; Groebner cofactors for `linear_combination`; python-flint Arb signs; SoPlex exact LP; CSDP sum-of-squares certificates; mpmath PSLQ; TxGraffiti-style conjecture mining; OpenEvolve-style program evolution; packed Nat tables for `decide +kernel` checks. |
-| `whiteboard` | `goal_tree`, `read`, `lemma_add`, `lemma_update`, `dead_end_add`, `dead_end_find`, `coverage_add` | Shared SQLite (WAL): goal tree (read-only here), lemma DAG, dead-end memory, refutation coverage. |
+| `compute` | `witness_search`, `enumerate`, `graph_search`, `local_search`, `sat_solve`, `sage`, `gap`, `pari`, `macaulay2`, `snappy`, `mace4`, `ideal_cofactors`, `interval_sign`, `exact_lp`, `sos_certificate`, `pslq`, `conjecture_mine`, `evolve`, `certificate_table` | Size-ordered symmetry-aware integer search with Plausible-style shrinking; geng graph search (or a saved graph6 list); simulated annealing; CaDiCaL + DRAT-trim; warm Sage worker (also SnapPy); GAP + SmallGrp, PARI/GP, Macaulay2 and Mace4 CLIs; Groebner cofactors for `linear_combination`; python-flint Arb signs; SoPlex exact LP; CSDP sum-of-squares certificates; mpmath PSLQ; TxGraffiti-style conjecture mining; OpenEvolve-style program evolution; packed Nat tables for `decide +kernel` checks. |
+| `whiteboard` | `proof_gap`, `goal_tree`, `read`, `lemma_add`, `lemma_update`, `dead_end_add`, `dead_end_find`, `coverage_add` | Shared SQLite (WAL): goal tree (read-only here), lemma DAG, dead-end memory, refutation coverage. |
 
 Details that matter for trust:
 
@@ -340,6 +342,20 @@ Details that matter for trust:
   predicate is checked invariant under each generator on the first 5000 points; otherwise the
   search refuses. This is a spot check, not a proof, and coverage records the assumption.
   `graph_search` checks isomorphism invariance on the first 200 graphs.
+- **Bounded witness search.** `compute.witness_search(problem=id, max_bound=20)` tests
+  the frozen executable predicate. For a proposed lemma, supply its Python
+  `hypotheses`, `conclusion` and typed variables. An integer bound clips every
+  coordinate to its declared range within `[-20, 20]`. For a single graph6 variable
+  the bound is the exact vertex count. Alternatively pass explicit `cases`, such
+  as rational assignments or operation tables. A fresh process rechecks each reported
+  witness. Finite exclusions report the exact number of assignments replayed, including
+  every labelling for graphs. Repeat with `replay_only=true` to bypass discovery and
+  stored examples. Timeouts carry no exclusion certificate.
+- **Live proof gaps.** `whiteboard.proof_gap(problem=id)` returns full open statements,
+  pending story steps and the latest checked lemma, dead end and counterexample.
+  Supply the previous checkpoint and a proposed statement to detect an unchanged
+  frontier or a textual restatement. The round runner logs these checkpoints every
+  `-StallCalls` completed calls. Operators can also run `lemmata-mcp goals gap <id>`.
 - **Coverage outcomes** keep `timed_out` (with how far it got), `no_witness_in_domain` (the whole
   bounded domain was searched) and `lemma_refuted` (a witness was found) apart; `error` means some
   points raised and the domain is not fully covered. `lemma_refuted` marks the lemma refuted.

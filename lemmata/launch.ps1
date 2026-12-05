@@ -49,18 +49,24 @@ function Read-LaunchLines([hashtable]$State, [string]$Log, [switch]$Drain) {
     if ($cut + 1 -lt $bytes.Length) { $State.buffer.Write($bytes, $cut + 1, $bytes.Length - $cut - 1) }
     foreach ($line in $text.Split("`n")) {
         $m = $script:ToolLine.Match($line)
-        if ($m.Success) { Write-Timing $State.timings $State.attempt $m.Groups[2].Value $m.Groups[1].Value $State.clock }
+        if ($m.Success) {
+            Write-Timing $State.timings $State.attempt $m.Groups[2].Value $m.Groups[1].Value $State.clock
+            if ($m.Groups[1].Value -eq 'completed') { $State.completed++ }
+        }
     }
 }
 
-# Runs a launch file for at most $Ms milliseconds; returns @{ exit; killed; elapsed_ms }.
-function Invoke-Launch([string]$Launch, [string]$Log, [double]$Ms, [string]$Timings, [string]$AttemptId) {
+# Runs a launch file for at most $Ms milliseconds. OnPoll receives the completed
+# tool count and must return without waiting for external work.
+function Invoke-Launch([string]$Launch, [string]$Log, [double]$Ms, [string]$Timings, [string]$AttemptId,
+                       [scriptblock]$OnPoll) {
     $state = @{
         offset = if (Test-Path -LiteralPath $Log) { (Get-Item -LiteralPath $Log).Length } else { 0 }
         buffer = New-Object IO.MemoryStream
         clock = [Diagnostics.Stopwatch]::StartNew()
         timings = $Timings
         attempt = $AttemptId
+        completed = 0
     }
     $proc = Start-Process cmd.exe -ArgumentList '/c', "`"$Launch`"" -PassThru -NoNewWindow
     $null = $proc.Handle  # PS 5.1 needs the handle cached for ExitCode
@@ -73,6 +79,9 @@ function Invoke-Launch([string]$Launch, [string]$Log, [double]$Ms, [string]$Timi
             $exited = $proc.WaitForExit(100)
             Read-LaunchLines $state $Log
             if ($exited) { break }
+            if ($OnPoll) {
+                try { & $OnPoll $state.completed } catch { Write-Warning "Proof-gap monitor: $_" }
+            }
             if ((Get-Date) -ge $end) {
                 & taskkill.exe /PID $proc.Id /T /F | Out-Null
                 $proc.WaitForExit()
@@ -91,5 +100,5 @@ function Invoke-Launch([string]$Launch, [string]$Log, [double]$Ms, [string]$Timi
         try { [IO.File]::Open($Log, 'OpenOrCreate', 'ReadWrite', 'None').Dispose(); break } catch { Start-Sleep 1 }
     }
     if ($killed) { [IO.File]::AppendAllText($Log, "ROUND_KILLED $((Get-Date).ToString('o'))`r`n", $script:launchUtf8) }
-    @{ exit = $proc.ExitCode; killed = $killed; elapsed_ms = [Math]::Round($state.clock.Elapsed.TotalMilliseconds) }
+    @{ exit = $proc.ExitCode; killed = $killed; completed_calls = $state.completed; elapsed_ms = [Math]::Round($state.clock.Elapsed.TotalMilliseconds) }
 }

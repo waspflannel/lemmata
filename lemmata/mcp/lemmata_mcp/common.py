@@ -179,20 +179,24 @@ def base_env(**extra: str) -> dict[str, str]:
     }
 
 
-def run_job(payload: dict[str, Any], timeout: float, memory_gb: int = 4) -> dict[str, Any]:
+def run_job(
+    payload: dict[str, Any], timeout: float, memory_gb: int = 4, *, grace_s: float = 30
+) -> dict[str, Any]:
     """Run `lemmata_mcp.jobs` (worker-written Python) sandboxed, one JSON in, one JSON out."""
     env = base_env()
     cmd = sandboxed([sys.executable, "-I", "-m", "lemmata_mcp.jobs"], env, [SCRATCH])
     # The job enforces `timeout` itself and reports partial coverage; this is the backstop.
     code, out, err = run(
         cmd,
-        timeout=timeout + 30,
+        timeout=timeout + grace_s,
         env=env,
         stdin=json.dumps({**payload, "timeout": timeout}),
         preexec=limit_memory(memory_gb << 30),
     )
     if code is None:
         return {"error": "job killed after hard timeout", "stderr": err[-2000:]}
+    if code != 0:
+        return {"error": f"job failed (exit {code})", "stderr": err[-4000:]}
     try:
         return json.loads(out.strip().splitlines()[-1])
     except (json.JSONDecodeError, IndexError):

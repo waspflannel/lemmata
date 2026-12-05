@@ -9,9 +9,9 @@ passes the story's current `revision` (a stale revision is refused: `read`, then
 
 ## Ops
 
-- `start(goal_id, attempt_id?)`: allocates the next story (at most 2 per challenge, one active)
-  or returns the active one (`resumed: true`). On resume, continue at `first_open`; never redo
-  an accepted step.
+- `start(goal_id, attempt_id?, scenario?)`: use the coordinator's stable scenario name on every
+  start and resume. Each scenario has its own active story and two attempts per challenge.
+  Omit the name to resume a legacy or solo story. Continue at `first_open` on resume.
 - `update(story_no, revision, fields)`: writes stage fields (below) until `freeze`.
 - `freeze(story_no, revision)`: runs the mechanical mapping checks and freezes the mapping and
   the statement list. It returns the problems if any; fix them once (`update`, `freeze` again).
@@ -25,8 +25,9 @@ passes the story's current `revision` (a stale revision is refused: `read`, then
   is allowed; a second failure on the same step abandons the story.
 - `bridge(story_no, revision, diagnostic?)`: after `goal_close` / `goal_refute` with the bridge
   lemma, records the tool outcome. It is verified against the goal tree.
-- `abandon(story_no, revision, reason)`: ends the story with a reason. Only then may a second,
-  materially different story start.
+- `abandon(story_no, revision, reason)`: ends the story with a reason. A second, materially
+  different story may start after abandonment or supersession. If another worker splits the
+  target, keep working on the original statement. A split parent can still be closed or refuted.
 - `read(story_no?)`: the document and its summary (`checked`, `total`, `first_open`).
 
 ## Stages (fields)

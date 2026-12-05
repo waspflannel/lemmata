@@ -27,7 +27,7 @@ from .common import PACKAGE_DIR
 
 SCHEMA_VERSION = 1
 EXPORT_VERSION = 1
-MAX_STORIES = 2
+MAX_STORIES_PER_SCENARIO = 2
 MAX_FAILURES = 2  # a failed step or freeze gets one repair
 STAGES = ("anchor", "story", "map", "obstacle", "solve", "translate", "check", "done")
 STAGE_FIELDS = (
@@ -155,6 +155,7 @@ def summary(doc: dict[str, Any]) -> dict[str, Any]:
     obstacle = doc.get("obstacle") or {}
     return {
         "story_no": doc["story_no"],
+        "scenario": doc.get("scenario"),
         "status": doc["status"],
         "stage": doc["stage"],
         "goal_id": doc["goal_id"],
@@ -178,7 +179,8 @@ def _resolution(db: sqlite3.Connection, doc: dict[str, Any]) -> str:
         goal = board.live_goal(doc["challenge_id"], doc["goal_id"], db)
     except ValueError:
         return "superseded"
-    if goal["status"] == "open":
+    # A split keeps the parent's statement and goal_close/goal_refute accept it.
+    if goal["status"] in ("open", "split"):
         return "live"
     steps = _steps(doc)
     bridge = _accepted(doc).get(steps[-1].get("id")) if steps else None
@@ -407,17 +409,22 @@ def _write(
     return {**result, "summary": summary(doc)}
 
 
-def start(problem: str, goal_id: int, attempt_id: str | None) -> dict[str, Any]:
+def start(
+    problem: str, goal_id: int, attempt_id: str | None, scenario: str | None = None
+) -> dict[str, Any]:
     from .verdict_server import _challenge
 
     _challenge(problem)
+    scenario = (scenario or "").strip()
     with closing(_begin()) as db:
         try:
-            active = db.execute(
-                "SELECT story_no FROM stories WHERE problem = ? AND status = 'active'", (problem,)
-            ).fetchone()
-            if active:
-                doc = _load(db, problem, active["story_no"])
+            assigned = db.execute(
+                "SELECT story_no, status FROM stories WHERE problem = ?"
+                " AND COALESCE(json_extract(doc, '$.scenario'), '') = ? ORDER BY story_no",
+                (problem, scenario),
+            ).fetchall()
+            if assigned and assigned[-1]["status"] == "active":
+                doc = _load(db, problem, assigned[-1]["story_no"])
                 _refresh(db, doc)
                 if doc["status"] == "active":
                     db.execute("ROLLBACK")
@@ -426,13 +433,12 @@ def start(problem: str, goal_id: int, attempt_id: str | None) -> dict[str, Any]:
                 _save(db, doc)
                 db.execute("COMMIT")
                 return {"ended": True, "story": doc, "summary": summary(doc)}
-            count = db.execute(
-                "SELECT COUNT(*) AS n FROM stories WHERE problem = ?", (problem,)
-            ).fetchone()["n"]
-            if count >= MAX_STORIES:
-                raise ValueError(f"story budget used: {MAX_STORIES} stories per challenge")
-            if count and _load(db, problem, count)["status"] != "abandoned":
-                raise ValueError("a second story requires an abandoned first story")
+            if len(assigned) >= MAX_STORIES_PER_SCENARIO:
+                raise ValueError(f"story budget used: {MAX_STORIES_PER_SCENARIO} stories per scenario")
+            if assigned and _load(db, problem, assigned[-1]["story_no"])["status"] not in (
+                "abandoned", "superseded"
+            ):
+                raise ValueError("a second story requires an abandoned or superseded first story")
             goal = board.live_goal(problem, goal_id, db)
             if goal["status"] != "open":
                 raise ValueError(f"goal {goal_id} is {goal['status']}; start on an open leaf")
@@ -448,7 +454,10 @@ def start(problem: str, goal_id: int, attempt_id: str | None) -> dict[str, Any]:
                 "challenge_id": problem,
                 "goal_id": goal_id,
                 "goal_hash": goal["stmt_hash"],
-                "story_no": count + 1,
+                "story_no": db.execute(
+                    "SELECT COALESCE(MAX(story_no), 0) + 1 FROM stories WHERE problem = ?", (problem,)
+                ).fetchone()[0],
+                "scenario": scenario or None,
                 "attempt_id": attempt_id,
                 "revision": 1,
                 "stage": "anchor",
@@ -687,8 +696,8 @@ def read(problem: str, story_no: int | None) -> dict[str, Any]:
         if doc is None:
             raise ValueError(f"no story {story_no} for {problem}")
         return {"story": doc, "summary": summary(doc)}
-    active = next((d for d in docs if d["status"] == "active"), None)
-    return {"stories": [summary(d) for d in docs], "active": active, "budget": MAX_STORIES}
+    active = next((d for d in docs if d["status"] == "active" and not d.get("scenario")), None)
+    return {"stories": [summary(d) for d in docs], "active": active, "budget": MAX_STORIES_PER_SCENARIO}
 
 
 def rank(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:

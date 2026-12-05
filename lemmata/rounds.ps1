@@ -37,9 +37,8 @@ an explanation (<Name>-learn.md, prompt from `goals prompt --learn`), then `lemm
 renders <Name>-learn.html, a self-contained page with the goal tree and Lean sources.
 
 -StoryMode: every round prompt (first, brief, custom template or fallback) also asks the agent
-to work in story mode: besides ordinary work, the coordinator runs at most one Story worker
-(stage contract from `whiteboard.story_record op=contract`) inside the same round cap, at most
-two stories per challenge. After each round `goals stories --out` copies the stories into
+to work in story mode: the coordinator assigns separate scenarios to parallel workers within
+the same round cap, with two story attempts per scenario. After each round `goals stories --out` copies the stories into
 <Name>-stories.json (the portable checkpoint; the whiteboard stays authoritative) and the log
 names leaf, obstacle, checked/total steps and the first open step. Stories never count as
 progress. -Resume keeps the run's earlier -StoryMode choice unless the switch is given again.
@@ -57,7 +56,7 @@ lemmata\rounds.cmd -Challenge <id> -Name even -MaxRounds 2 -DryRun   # write rou
 lemmata\rounds.cmd -Challenge <id> -Name even -Learn -DryRun   # also write the Learn step's files
 
 .EXAMPLE
-lemmata\rounds.cmd -Challenge <id> -Name e699 -StoryMode -Learn   # one Story worker beside the rounds
+lemmata\rounds.cmd -Challenge <id> -Name e699 -StoryMode -Learn
 #>
 param(
     [Parameter(Mandatory)][string]$Challenge,
@@ -170,6 +169,15 @@ function Get-Json([string[]]$McpArgs) {
     try { $line | ConvertFrom-Json } catch { $null }
 }
 
+function Write-GapReport($gap, $completed) {
+    $leaves = @($gap.open_goals | ForEach-Object {
+        $statement = if ($_.lean_statement -eq 'Claim') { $gap.claim } else { $_.lean_statement }
+        "#$($_.id) $statement"
+    }) -join ' | '
+    $steps = @($gap.story_steps | ForEach-Object { "$($_.story)/$($_.step_id) $($_.statement)" }) -join ' | '
+    Write-Log "proof gap after $completed calls: [$leaves], steps [$steps], latest lemma $($gap.latest_checked.id), dead end $($gap.latest_dead_end.id), counterexample $($gap.latest_counterexample.id). $($gap.advice)"
+}
+
 $templateWsl = $null
 if ($PromptTemplate) {
     $templateWsl = (& wsl.exe -d $distro --exec wslpath -a ((Resolve-Path -LiteralPath $PromptTemplate).Path) | Select-Object -First 1)
@@ -185,9 +193,8 @@ End with `submit_verdict` (UNRESOLVED citing lemma ids, or PROVED/DISPROVED with
 
 # -StoryMode adds this request to whichever prompt was selected; lemmata-math.md has the rules.
 $storyRequest = "`n`nStory mode: work on challenge $Challenge in story mode (see Story mode in your" +
-    " instructions). Ordinary proof and counterexample work keeps priority; run at most one Story" +
-    " worker within this round's time, resuming the active story if there is one" +
-    " (whiteboard.story_record op=start returns it). No extra round is added for a story.`n"
+    " instructions). Within the round cap, resume active stories and assign distinct scenarios" +
+    " to parallel Story workers. Pass each worker its goal and stable scenario name for op=start.`n"
 
 # Copies the stories into <Name>-stories.json and logs one line per story. $null when story mode
 # is off or the export fails (a reporting gap only: the whiteboard keeps the stories).
@@ -327,6 +334,19 @@ if ($Resume) {
 $lastThread = $forkFrom  # the Learn step forks the newest thread, also in -Fresh mode
 if ($Fresh) { $forkFrom = $null }
 
+# Direct and resumed runs use the same worker allowlist and instructions as start.ps1.
+if (-not $DryRun) {
+    foreach ($file in 'lemmata.config.toml', 'lemmata-math.md') {
+        $source = Join-Path (Join-Path $root 'lemmata\config') $file
+        $installed = Join-Path $codexHome $file
+        if (-not (Test-Path -LiteralPath $installed) -or
+            (Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $installed).Hash) {
+            Copy-Item -LiteralPath $source -Destination $installed -Force -ErrorAction Stop
+            Write-Log "refreshed worker profile file $file"
+        }
+    }
+}
+
 # --- Loop --------------------------------------------------------------------------
 $deadline = (Get-Date).AddHours($TimeCapHours)
 $failures = 0
@@ -359,6 +379,7 @@ while (-not $status) {
         $status = 'verdict'; break
     }
     $promptText = Get-RoundPrompt $round
+    $promptText += "`nRead whiteboard.proof_gap now. After each batch of about $StallCalls tool calls, pass the previous checkpoint and your proposed Lean statement. Use the open implication and evidence to decide whether to continue or change approach."
     if ($StoryMode) { $promptText += "$storyRequest Record attempt_id $attemptId when starting a story." }
     [IO.File]::WriteAllText($promptFile, $promptText, $utf8)
     $promptBytes = $utf8.GetByteCount($promptText)
@@ -369,7 +390,7 @@ while (-not $status) {
         Write-Log "dry run: round $round prompt $promptFile"
         Write-Log "dry run: launch $launch"
         if ($StoryMode) {
-            Write-Log "dry run: story mode on: the prompt asks for at most one Story worker inside the round cap (2 stories per challenge); stories export to $(Join-Path $OutDir "$Name-stories.json") after each round"
+            Write-Log "dry run: story mode on: workers have separate scenarios; stories export to $(Join-Path $OutDir "$Name-stories.json") after each round"
         }
         Write-Host ($cmdLines -join "`n")
         $status = 'dry-run'
@@ -378,7 +399,54 @@ while (-not $status) {
 
     $started = Get-Date
     Write-Log "round $round start$(if ($forkFrom) { " (fork $forkFrom)" } else { ' (new session)' }), cap $([Math]::Round($roundMs / 3600000, 2))h"
-    $run = Invoke-Launch $launch $log $roundMs $timings $attemptId
+    $initial = Get-Json @('goals', 'gap', $Challenge)
+    if ($initial) { Write-GapReport $initial 0 }
+    $gapState = @{ previous = $initial.checkpoint; calls = 0; reported = 0; proc = $null; output = $null }
+    $onPoll = {
+        param($completed)
+        if ($gapState.proc) {
+            if (-not $gapState.output.IsCompleted -or -not $gapState.proc.HasExited) { return }
+            try {
+                if ($gapState.proc.ExitCode -eq 0) {
+                    $gap = $gapState.output.Result | ConvertFrom-Json
+                    $gapState.previous = $gap.checkpoint
+                    Write-GapReport $gap $gapState.calls
+                    $gapState.reported = $gapState.calls
+                }
+            } finally {
+                $gapState.proc.Dispose()
+                $gapState.proc = $null
+            }
+        }
+        if ($completed - $gapState.calls -lt $StallCalls) { return }
+        $gapState.calls = $completed
+        # Read the board asynchronously so WSL startup and SQLite locks cannot delay
+        # the 100 ms event sampler or its round deadline.
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = 'wsl.exe'
+        $info.Arguments = "-d $distro --cd ~ --exec .lemmata/bin/lemmata-mcp goals gap $Challenge"
+        if ($gapState.previous) { $info.Arguments += " --previous $($gapState.previous)" }
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $gapState.proc = [Diagnostics.Process]::Start($info)
+        $gapState.output = $gapState.proc.StandardOutput.ReadToEndAsync()
+    }
+    try {
+        $run = Invoke-Launch $launch $log $roundMs $timings $attemptId $onPoll
+    } finally {
+        if ($gapState.proc) {
+            if (-not $gapState.proc.HasExited) { $gapState.proc.Kill() }
+            $gapState.proc.Dispose()
+        }
+    }
+    if ($run.completed_calls - $gapState.reported -ge $StallCalls) {
+        $gapArgs = @('goals', 'gap', $Challenge)
+        if ($gapState.previous) { $gapArgs += @('--previous', $gapState.previous) }
+        $lastGap = Get-Json $gapArgs
+        if ($lastGap) { Write-GapReport $lastGap $run.completed_calls }
+    }
     $killed = $run.killed
     if ($killed) { Write-Log "ROUND_KILLED round $round after the time cap" }
     $exitCode = $run.exit

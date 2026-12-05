@@ -1,6 +1,7 @@
 """`lemmata-mcp goals ...`: goal-tree state for a round runner (operator side, read-mostly).
 
 goals show <problem>                                    goal_tree JSON
+goals gap <problem> [--previous CHECKPOINT]             live obligations and recent evidence
 goals snapshot <problem> --round N --phase begin|end [--thread ID]
                                                         one JSON line (stats, progress, verdict)
 goals prompt <problem> --round N [--template FILE]      the next round's prompt (UTF-8)
@@ -174,7 +175,7 @@ def stall_advice(problem: str, round_: int, nodes: dict[int, dict[str, Any]]) ->
 # --- round-runner ingestion (F.6) ---------------------------------------------------------
 
 GOAL_TOOLS = ("goal_split", "goal_close", "goal_refute")
-BOUNDED_TOOLS = ("enumerate", "graph_search", "sat_solve", "certificate_table")
+BOUNDED_TOOLS = ("enumerate", "graph_search", "sat_solve", "certificate_table", "witness_search")
 OUTCOME = {"timeout": "timed_out", "transport": "error"}
 
 
@@ -335,6 +336,10 @@ def ingest_attempt(
                 for k in ("max_bound", "n", "variables", "geng_flags", "field_bits", "chunk_rows")
                 if k in args
             }
+            if call["tool"] == "witness_search":
+                bounds = call["_data"].get("scope")
+                if not isinstance(bounds, dict) or not bounds.get("scope_sha"):
+                    continue
             cur = db.execute(
                 "INSERT INTO coverage (problem, lemma_id, generator, generator_version, bounds,"
                 " shard, symmetry, outcome, reached, witness, artifact, owner, created_at)"
@@ -506,6 +511,9 @@ def main(argv: list[str]) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     show = commands.add_parser("show")
     show.add_argument("problem")
+    gap = commands.add_parser("gap")
+    gap.add_argument("problem")
+    gap.add_argument("--previous")
     snap = commands.add_parser("snapshot")
     snap.add_argument("problem")
     snap.add_argument("--round", type=int, required=True)
@@ -549,6 +557,8 @@ def main(argv: list[str]) -> None:
             else:
                 result = {"stories": [story.summary(d) for d in story.stories(args.problem)]}
             print(json.dumps(result, ensure_ascii=False))
+        elif args.command == "gap":
+            print(json.dumps(board.proof_gap(args.problem, args.previous), ensure_ascii=False))
         elif args.command == "show":
             verdict_server._challenge(args.problem)
             print(json.dumps(board.goal_tree(args.problem), ensure_ascii=False, indent=1))

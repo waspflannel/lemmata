@@ -236,79 +236,39 @@ def _comparator(
 
 # --- independent witness replay -------------------------------------------------------------
 
-# Deliberately separate from jobs.py: a fresh interpreter, the frozen predicate, exact types,
-# strict booleans. Shares no code with the search that produced the witness.
-REPLAY = r"""
-import json, sys
-from fractions import Fraction
-job = json.loads(sys.stdin.read())
-def convert(var, raw):
-    kind = var.get("type", "int")
-    if kind in ("int", "nat", "pos"):
-        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
-            raise ValueError(f"{var['name']}: integer expected")
-        value = int(raw)
-        if (kind == "nat" and value < 0) or (kind == "pos" and value <= 0):
-            raise ValueError(f"{var['name']}: outside {kind}")
-    elif kind == "rat":
-        value = Fraction(str(raw))
-    elif kind == "bool":
-        if not isinstance(raw, bool):
-            raise ValueError(f"{var['name']}: bool expected")
-        value = raw
-    elif kind == "list[int]":
-        if not all(isinstance(x, int) and not isinstance(x, bool) for x in raw):
-            raise ValueError(f"{var['name']}: list of integers expected")
-        value = list(raw)
-    elif kind == "list[list[int]]":  # operation tables and matrices (Mace4, GAP)
-        if not all(isinstance(row, list) and all(isinstance(x, int) and not isinstance(x, bool)
-                                                  for x in row) for row in raw):
-            raise ValueError(f"{var['name']}: list of integer lists expected")
-        value = [list(row) for row in raw]
-    elif kind == "graph6":
-        import networkx
-        value = networkx.from_graph6_bytes(str(raw).encode())
-    else:
-        raise ValueError(f"unknown variable type {kind}")
-    if var.get("min") is not None and value < var["min"]:
-        raise ValueError(f"{var['name']} below min")
-    if var.get("max") is not None and value > var["max"]:
-        raise ValueError(f"{var['name']} above max")
-    return value
-names = [v["name"] for v in job["variables"]]
-if sorted(names) != sorted(job["witness"]):
-    raise ValueError(f"witness must give exactly {names}")
-args = {v["name"]: convert(v, job["witness"][v["name"]]) for v in job["variables"]}
-ns = {}
-exec(job["predicate"], ns)
-hyps = ns["hypotheses"](**args)
-hyps = list(hyps) if isinstance(hyps, (list, tuple)) else [hyps]
-concl = ns["conclusion"](**args)
-print(json.dumps({"hypotheses": [repr(h) for h in hyps],
-                  "all_hypotheses_true": all(h is True for h in hyps),
-                  "conclusion": repr(concl), "conclusion_false": concl is False}))
-"""
 
-
-def _replay(c: dict[str, Any], witness: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
+# Check the predicate against exact types and strict booleans in a fresh interpreter.
+def _replay(c: dict[str, Any], witness: dict[str, Any], timeout: float = 120) -> dict[str, Any]:
     if not c["predicate"]:
         return {
             "replayed": False,
             "reason": "challenge has no frozen predicate; prove `claim_neg` in Lean instead",
         }
     env = base_env()
-    cmd = sandboxed([sys.executable, "-I", "-c", REPLAY], env, [SCRATCH])
+    cmd = sandboxed([sys.executable, "-I", "-m", "lemmata_mcp.witness_replay"], env, [SCRATCH])
     code, out, err = run(
         cmd,
         timeout=timeout,
         env=env,
         stdin=json.dumps(
-            {"predicate": c["predicate"], "variables": c["variables"], "witness": witness}
+            {
+                "predicate": c["predicate"],
+                "variables": c["variables"],
+                "witness": witness,
+                "graph_vertices": c.get("graph_vertices"),
+            }
         ),
     )
     if code != 0:
         return {"replayed": False, "reason": "replay failed", "stderr": err[-2000:]}
-    result = json.loads(out.strip().splitlines()[-1])
+    try:
+        result = json.loads(out.strip().splitlines()[-1])
+        if any(
+            type(result[key]) is not bool for key in ("all_hypotheses_true", "conclusion_false")
+        ):
+            raise ValueError("expected Boolean replay results")
+    except (IndexError, KeyError, TypeError, ValueError):
+        return {"replayed": False, "reason": "invalid replay output"}
     result["replayed"] = result["all_hypotheses_true"] and result["conclusion_false"]
     if not result["replayed"]:
         result["reason"] = "witness does not violate the frozen statement"

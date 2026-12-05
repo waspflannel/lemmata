@@ -25,11 +25,16 @@ check_for_update_on_startup = false
 [lemmata]
 # The single fork-only switch. Gates non-math extensions in app-server and turns
 # on the hard tool allowlist below. Entries are `name` or `namespace/name`.
-# MCP tools live in the `mcp__<server>` namespace. Keep this list equal to the union of
-# the `enabled_tools` lists below. verdict/freeze_statement is operator-only and absent.
+# MCP entries match the enabled server tools. The coordinator also needs worker controls.
 mode = true
 research = false
 allowed_tools = [
+  "collaboration/spawn_agent",
+  "collaboration/wait_agent",
+  "collaboration/send_message",
+  "collaboration/list_agents",
+  "collaboration/followup_task",
+  "collaboration/interrupt_agent",
   # lean: warm REPL
   "mcp__lean/check",
   "mcp__lean/portfolio",
@@ -67,6 +72,7 @@ allowed_tools = [
   "mcp__library/pi_base",
   # compute
   "mcp__compute/enumerate",
+  "mcp__compute/witness_search",
   "mcp__compute/graph_search",
   "mcp__compute/sat_solve",
   "mcp__compute/sage",
@@ -92,6 +98,7 @@ allowed_tools = [
   "mcp__verdict/submit_verdict",
   # whiteboard
   "mcp__whiteboard/goal_tree",
+  "mcp__whiteboard/proof_gap",
   "mcp__whiteboard/read",
   "mcp__whiteboard/lemma_add",
   "mcp__whiteboard/lemma_update",
@@ -267,7 +274,7 @@ args = ["-d", "Ubuntu", "--cd", "~", "--exec", ".lemmata/bin/lemmata-mcp", "comp
 startup_timeout_sec = 120
 tool_timeout_sec = 3600
 enabled_tools = [
-  "enumerate", "graph_search", "sat_solve", "sage", "ideal_cofactors", "interval_sign",
+  "enumerate", "witness_search", "graph_search", "sat_solve", "sage", "ideal_cofactors", "interval_sign",
   "gap", "pari", "macaulay2", "mace4", "snappy", "exact_lp", "sos_certificate", "pslq",
   "local_search", "conjecture_mine", "evolve", "certificate_table", "sequence_diff",
 ]
@@ -289,6 +296,6 @@ args = ["-d", "Ubuntu", "--cd", "~", "--exec", ".lemmata/bin/lemmata-mcp", "whit
 startup_timeout_sec = 120
 tool_timeout_sec = 60
 enabled_tools = [
-  "goal_tree", "read", "lemma_add", "lemma_update", "dead_end_add", "dead_end_find",
+  "goal_tree", "proof_gap", "read", "lemma_add", "lemma_update", "dead_end_add", "dead_end_find",
   "coverage_add", "story_record",
 ]
