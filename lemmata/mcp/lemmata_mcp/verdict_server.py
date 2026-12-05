@@ -32,14 +32,18 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from . import audit
 from .common import (
+    ALLOWED_AXIOMS,
+    CHECKS,
     CHILD_PATH,
     PINS,
     SCRATCH,
-    STANDARD_AXIOMS,
     STATE,
     VERIFY_PROJECT,
     base_env,
+    confined,
+    exclusive,
     extra_imports,
     run,
     sandboxed,
@@ -111,6 +115,10 @@ def connect() -> sqlite3.Connection:
     if "library" not in {r["name"] for r in db.execute("PRAGMA table_info(challenges)")}:
         with contextlib.suppress(sqlite3.OperationalError):  # another connection added it
             db.execute("ALTER TABLE challenges ADD COLUMN library TEXT")
+    # Verdict hardening: the check record of each submission (JSON); NULL before it.
+    if "checks" not in {r["name"] for r in db.execute("PRAGMA table_info(submissions)")}:
+        with contextlib.suppress(sqlite3.OperationalError):
+            db.execute("ALTER TABLE submissions ADD COLUMN checks TEXT")
     return db
 
 
@@ -123,6 +131,23 @@ def _challenge(challenge_id: str) -> dict[str, Any]:
     c["variables"] = json.loads(c["variables"]) if c["variables"] else None
     c["library"] = json.loads(c["library"]) if c.get("library") else {}
     return c
+
+
+IDENTITY_FIELDS = ("imports", "preamble", "claim", "predicate", "variables", "second_of")
+
+
+def _identity(c: dict[str, Any], library: dict[str, str]) -> str:
+    """Challenge id: a hash of the frozen statement (library digests only when imported)."""
+    identity = {k: c[k] for k in IDENTITY_FIELDS}
+    if library:  # pinned in the identity; specs without library imports keep their old ids
+        identity["library"] = library
+    return sha256(json.dumps(identity, sort_keys=True))[:16]
+
+
+def frozen_ok(c: dict[str, Any]) -> bool:
+    """The stored statement still hashes to its id: nothing edited the frozen row (or the
+    library pins) behind the triggers' back."""
+    return _identity(c, c["library"]) == c["id"]
 
 
 def _prefix(c: dict[str, Any]) -> str:
@@ -194,7 +219,7 @@ def _comparator(
                 "challenge_module": "Challenge",
                 "solution_module": "Solution",
                 "theorem_names": theorems,
-                "permitted_axioms": list(STANDARD_AXIOMS),
+                "permitted_axioms": list(ALLOWED_AXIOMS),
             }
         )
     )
@@ -220,7 +245,8 @@ def _comparator(
         cmd += ["-E", f"{key}={value}"]
     cmd += ["--", "lake", "env", str(needed["comparator"]), "config.json"]
     started = time.monotonic()
-    code, out, err = run(cmd, timeout=COMPARATOR_TIMEOUT, cwd=directory, env={**os.environ})
+    with exclusive():  # one Mathlib-sized check at a time (fresh replays share the lock)
+        code, out, err = run(cmd, timeout=COMPARATOR_TIMEOUT, cwd=directory, env={**os.environ})
     log = directory / "comparator.log"
     log.write_text(f"$ {' '.join(cmd)}\nexit {code}\n--- stdout\n{out}\n--- stderr\n{err}\n")
     return {
@@ -426,13 +452,7 @@ def _freeze(
     if second_of:
         _challenge(second_of)
     library = _library_pins(c["imports"], library)
-    identity = {
-        k: c[k] for k in ("imports", "preamble", "claim", "predicate", "variables", "second_of")
-    }
-    if library:  # pinned in the identity; specs without library imports keep their old ids
-        identity["library"] = library
-    canonical = json.dumps(identity, sort_keys=True)
-    challenge_id = sha256(canonical)[:16]
+    challenge_id = _identity(c, library)
     if lts_brief is not None:
         if not tool_path("landrun"):
             raise RuntimeError("LTS import needs landrun; run setup-wsl.sh")
@@ -459,22 +479,9 @@ def _freeze(
                     "output": (out + err)[-3000:],
                 }
         if lts_brief is not None:
-            cmd = [
-                "systemd-run",
-                "--user",
-                "--quiet",
-                "--wait",
-                "--pipe",
-                "--collect",
-                "--property=SystemCallFilter=~@network-io",
-                "--property=RuntimeMaxSec=120",
-                f"--working-directory={directory}",
-                "--",
-                *sandboxed(cmd, env, [directory, SCRATCH / "tmp"]),
-            ]
-            env = dict(os.environ)
-            timeout = 135
-        code, out, err = run(cmd, timeout=timeout, cwd=directory, env=env)
+            code, out, err = confined(cmd, directory, 120)
+        else:
+            code, out, err = run(cmd, timeout=timeout, cwd=directory, env=env)
     finally:
         if lts_brief is not None:
             shutil.rmtree(directory)
@@ -732,8 +739,16 @@ def submit_verdict(
                     "root_id": cert["root_id"],
                     "lemma_ids": cert["lemma_ids"],
                 }
+    # Check 1 record for PROVED/DISPROVED (verdict hardening), stored with the submission.
+    checks: dict[str, Any] = {
+        "text_rules": {"passed": None},
+        "frozen_statement": {"passed": frozen_ok(c), "challenge": challenge_id},
+        "native_decide": CHECKS["native_decide"],
+    }
     if reference_error is not None:
         reason = reference_error
+    elif verdict != "UNRESOLVED" and not checks["frozen_statement"]["passed"]:
+        reason = "frozen_statement: the stored challenge does not hash to its id (edited)"
     elif verdict == "UNRESOLVED":
         accepted = bool(summary and summary.strip())
         reason = "recorded" if accepted else "UNRESOLVED needs a summary"
@@ -749,6 +764,7 @@ def submit_verdict(
             reason = "this challenge needs a checked second-formalization equivalence first"
         elif scan := scan_certificate(proof):
             reason = scan
+            checks["text_rules"]["passed"] = False
         elif embedded := [
             m for m in c["library"] if re.search(rf"(?m)^namespace {re.escape(m)}\b", proof)
         ]:
@@ -756,10 +772,8 @@ def submit_verdict(
                 f"the challenge imports {embedded[0]}: use the import, not a copy of its source"
             )
         else:
-            prefix = _imports(c, solution=True) + _prefix(c)
-            details = _comparator(
-                _challenge_file(c), prefix + "\n" + proof, [theorem], challenge_id, c["library"]
-            )
+            checks["text_rules"]["passed"] = True
+            details = _judge(c, proof, theorem, checks)
             accepted, log = details["passed"], details.get("log")
             reason = (
                 f"comparator accepted `{theorem}`"
@@ -769,18 +783,59 @@ def submit_verdict(
     elif verdict == "DISPROVED" and witness is not None:
         details = _replay(c, witness)
         accepted = details["replayed"]
+        checks["witness_replay"] = {"passed": accepted, "how": "fresh sandboxed python -I"}
         reason = (
             "witness replayed against the frozen predicate"
             if accepted
             else (details.get("reason", "replay failed"))
         )
+        if accepted and CHECKS["witness_needs_lean"]:
+            # Check 1 for a counterexample: the server writes `claim_neg` from the witness
+            # and comparator judges it like any other proof.
+            neg = audit.witness_claim_neg(c, witness)
+            if neg is None:
+                accepted = False
+                reason = (
+                    "witness replayed, but its values have no Lean literal here: submit "
+                    "`theorem claim_neg : ¬ Claim` in Lean"
+                )
+            else:
+                checks["text_rules"]["passed"] = True
+                certificate["proof"] = neg
+                details["lean"] = _judge(c, neg, "claim_neg", checks)
+                accepted, log = details["lean"]["passed"], details["lean"].get("log")
+                reason = (
+                    "witness replayed, and comparator accepted the `claim_neg` built from it"
+                    if accepted
+                    else "witness replayed, but the `claim_neg` built from it (`have hw := h "
+                    "<values in frozen variable order>`, then decide/norm_num/simp/omega) "
+                    "did not check: submit `theorem claim_neg : ¬ Claim` in Lean"
+                )
+        elif accepted:
+            checks["kernel_replay"] = {"passed": None, "skipped": "witness_needs_lean = false"}
     else:
         reason = f"{verdict} needs a certificate (proof or witness)"
+    record = None
+    if verdict != "UNRESOLVED":
+        if not accepted:
+            reason += "; not accepted, so the challenge stays UNRESOLVED"
+        record = {"passed": accepted, "checks": checks}
+        if not accepted:
+            record["reason"] = reason
     db = connect()
     db.execute(
         "INSERT INTO submissions (challenge_id, verdict, accepted, reason, certificate, log,"
-        " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (challenge_id, verdict, int(accepted), reason, json.dumps(certificate), log, time.time()),
+        " created_at, checks) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            challenge_id,
+            verdict,
+            int(accepted),
+            reason,
+            json.dumps(certificate),
+            log,
+            time.time(),
+            json.dumps(record) if record else None,
+        ),
     )
     conflict = None
     if accepted and verdict != "UNRESOLVED":
@@ -802,7 +857,37 @@ def submit_verdict(
     }
     if cert_digest is not None:
         result["certificate_sha256"] = cert_digest
+    if record is not None:
+        result["checks"] = audit.summary(record)
     return result
+
+
+def _judge(c: dict[str, Any], proof: str, theorem: str, checks: dict[str, Any]) -> dict[str, Any]:
+    """Comparator on `proof` after the frozen prefix, recorded in `checks`. Comparator
+    elaborates Challenge and Solution in a fresh sandboxed project, matches the theorem's type
+    against the frozen statement, permits only ALLOWED_AXIOMS and replays the export in the
+    kernel: the statement guard, axiom audit and kernel replay of check 1 for a verdict."""
+    prefix = _imports(c, solution=True) + _prefix(c)
+    details = _comparator(
+        _challenge_file(c), prefix + "\n" + proof, [theorem], c["id"], c["library"]
+    )
+    passed = details["passed"]
+    how = "comparator, fresh sandboxed project"
+    if not passed:  # comparator does not say which stage failed: its log does
+        checks["comparator"] = {"passed": False, "how": how, "seconds": details.get("seconds")}
+        return details
+    checks["statement"] = {
+        "passed": passed,
+        "pinned": {theorem: sha256(_prefix(c))},
+        "how": f"{how}: theorem type vs the frozen Challenge.lean",
+    }
+    checks["axioms"] = {"passed": passed, "allowed": list(ALLOWED_AXIOMS), "how": how}
+    checks["kernel_replay"] = {
+        "passed": passed,
+        "tool": f"{how}: lean4export + kernel replay",
+        "seconds": details.get("seconds"),
+    }
+    return details
 
 
 def freeze_cli(spec_path: str) -> None:
