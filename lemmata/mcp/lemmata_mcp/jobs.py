@@ -221,11 +221,12 @@ def enumerate_job(job: dict[str, Any]) -> dict[str, Any]:
     first_error = None
     completed_level = -1
     probe = _boundary_probe(bounds)
-    levels: list[tuple[str, Any]] = [("boundary", probe)] + [
-        (str(k), None) for k in range(max_level + 1)
-    ]
+    levels = itertools.chain([("boundary", probe)], ((str(k), None) for k in range(max_level + 1)))
     outcome = "no_witness_in_domain"
     for label, points in levels:
+        if time.monotonic() > deadline:
+            outcome = "timed_out"
+            break
         stream = points if points is not None else _shell(int(label), bounds)
         for x in stream:
             if not canonical(x):
@@ -316,6 +317,7 @@ def graph_job(job: dict[str, Any]) -> dict[str, Any]:
                 rng.shuffle(perm)
                 if test(nx.relabel_nodes(graph, dict(zip(graph.nodes, perm, strict=True)))) != hit:
                     proc.kill()
+                    proc.wait()
                     return {
                         "outcome": "error",
                         "graph6": g6,
@@ -332,8 +334,16 @@ def graph_job(job: dict[str, Any]) -> dict[str, Any]:
             if len(witnesses) >= job.get("max_witnesses", 1):
                 outcome = "lemma_refuted"
                 break
-    proc.kill()
-    proc.wait()
+    if outcome != "no_witness_in_domain":
+        proc.kill()
+    # A generator that failed (bad flags, missing file) must not read as an empty domain.
+    code = proc.wait()
+    if code and outcome == "no_witness_in_domain":
+        return {
+            "outcome": "error",
+            "error": f"graph generator exited {code}",
+            "evaluated": evaluated,
+        }
     if witnesses:
         outcome = "lemma_refuted"
     elif errors and outcome == "no_witness_in_domain":

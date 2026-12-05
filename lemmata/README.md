@@ -44,8 +44,9 @@ With `mode = false` (the default) both patches are inert and the fork behaves li
 
 The allowlist is the real guarantee, not the feature flags. Some current models request code mode
 (`exec`/`wait`) and `request_user_input` from the model catalog even with `features.code_mode = false`,
-so with `mode = false` those tools still appear. The catalog also selects multi-agent v2 unless
-`[agents] enabled = false`, which both profiles set.
+so with `mode = false` those tools still appear. Both profiles turn on multi-agent v2
+(`[agents] enabled = true`); only the prover allowlist includes its `collaboration` tools, so only
+the prover coordinator can delegate workers (Story Mode's Story worker among them).
 
 Unknown keys in `[lemmata]` are a config error, so a typo cannot silently switch the guards off.
 
@@ -60,8 +61,9 @@ in the thread's working directory could override `[lemmata]`, and requirements c
 
 Write an entry as `name` for a plain tool (`web_search`, `update_plan`) or `namespace/name` for a
 namespaced one. MCP tools use the namespace `mcp__<server>`, so the `check` tool of server `lean` is
-`mcp__lean/check`; the standalone web search tool is `web/run`. Keep `allowed_tools` equal to the
-union of the servers' `enabled_tools`; both profiles do.
+`mcp__lean/check`; the standalone web search tool is `web/run`. Keep the MCP entries of
+`allowed_tools` equal to the union of the servers' `enabled_tools`; both profiles do. Multi-agent
+tools live in the `collaboration` namespace (`collaboration/spawn_agent`).
 
 ## Running
 
@@ -220,7 +222,8 @@ Story worker loads with `whiteboard.story_record(problem, op="contract")`
 
 - **Caps.** The coordinator runs at most one Story worker at a time, inside the ordinary round
   cap, after normal work has its share. At most two stories per challenge, one active; a second
-  one needs the first abandoned with a reason and a different setting. A story stops on a
+  one needs the first abandoned with a reason (or superseded) and a different setting. A split of
+  the story's leaf by other work keeps the story on the original statement. A story stops on a
   missing mapping after one revision, a failed step after one repair, a duplicate idea, a stale
   leaf or the round cap. No extra round is ever added for a story.
 - **Stages.** Anchor (exact leaf statement), story, dictionary, obstacle, solution, backwards

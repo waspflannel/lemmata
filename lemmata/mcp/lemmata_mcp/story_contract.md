@@ -25,8 +25,10 @@ passes the story's current `revision` (a stale revision is refused: `read`, then
   is allowed; a second failure on the same step abandons the story.
 - `bridge(story_no, revision, diagnostic?)`: after `goal_close` / `goal_refute` with the bridge
   lemma, records the tool outcome. It is verified against the goal tree.
-- `abandon(story_no, revision, reason)`: ends the story with a reason. Only then may a second,
-  materially different story start.
+- `abandon(story_no, revision, reason)`: ends the story with a reason. A second, materially
+  different story may start only after the first is abandoned or superseded. If another worker
+  splits the target, keep working on the original statement: a split goal can still be closed
+  or refuted.
 - `read(story_no?)`: the document and its summary (`checked`, `total`, `first_open`).
 
 ## Stages (fields)

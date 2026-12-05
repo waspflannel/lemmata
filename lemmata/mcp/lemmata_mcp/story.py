@@ -178,7 +178,8 @@ def _resolution(db: sqlite3.Connection, doc: dict[str, Any]) -> str:
         goal = board.live_goal(doc["challenge_id"], doc["goal_id"], db)
     except ValueError:
         return "superseded"
-    if goal["status"] == "open":
+    # goal_close/goal_refute still accept a split goal: another worker's split keeps the story.
+    if goal["status"] in ("open", "split"):
         return "live"
     steps = _steps(doc)
     bridge = _accepted(doc).get(steps[-1].get("id")) if steps else None
@@ -431,8 +432,8 @@ def start(problem: str, goal_id: int, attempt_id: str | None) -> dict[str, Any]:
             ).fetchone()["n"]
             if count >= MAX_STORIES:
                 raise ValueError(f"story budget used: {MAX_STORIES} stories per challenge")
-            if count and _load(db, problem, count)["status"] != "abandoned":
-                raise ValueError("a second story requires an abandoned first story")
+            if count and _load(db, problem, count)["status"] not in ("abandoned", "superseded"):
+                raise ValueError("a second story requires an abandoned or superseded first story")
             goal = board.live_goal(problem, goal_id, db)
             if goal["status"] != "open":
                 raise ValueError(f"goal {goal_id} is {goal['status']}; start on an open leaf")

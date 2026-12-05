@@ -25,11 +25,18 @@ check_for_update_on_startup = false
 [lemmata]
 # The single fork-only switch. Gates non-math extensions in app-server and turns
 # on the hard tool allowlist below. Entries are `name` or `namespace/name`.
-# MCP tools live in the `mcp__<server>` namespace. Keep this list equal to the union of
+# MCP tools live in the `mcp__<server>` namespace. Keep the MCP entries equal to the union of
 # the `enabled_tools` lists below. verdict/freeze_statement is operator-only and absent.
 mode = true
 research = false
 allowed_tools = [
+  # multi-agent v2 ([agents] below): the coordinator delegates workers, e.g. the Story worker
+  "collaboration/spawn_agent",
+  "collaboration/wait_agent",
+  "collaboration/send_message",
+  "collaboration/list_agents",
+  "collaboration/followup_task",
+  "collaboration/interrupt_agent",
   # lean: warm REPL
   "mcp__lean/check",
   "mcp__lean/portfolio",
