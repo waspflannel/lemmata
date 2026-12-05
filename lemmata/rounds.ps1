@@ -44,6 +44,12 @@ two stories per challenge. After each round `goals stories --out` copies the sto
 names leaf, obstacle, checked/total steps and the first open step. Stories never count as
 progress. -Resume keeps the run's earlier -StoryMode choice unless the switch is given again.
 
+Cheap pass: before each round (and before its `begin` snapshot, so it never counts as progress
+or toward a stall) `lemmata-mcp goals cheap` tries a bounded tactic sweep, z3 and a small-value
+search on the open goals ([lemmata.cheap_pass] in lemmata.config.toml). Hits become Lean-checked
+goal steps; a resolved root is submitted through comparator, and the run then stops with
+`verdict`. Results go to the board, the round prompt and the run record. -NoCheapPass skips it.
+
 Runs only on the ChatGPT login in %USERPROFILE%\.lemmata; API keys are removed from the
 environment, and the runner stops if the login is not ChatGPT.
 
@@ -58,6 +64,9 @@ lemmata\rounds.cmd -Challenge <id> -Name even -Learn -DryRun   # also write the 
 
 .EXAMPLE
 lemmata\rounds.cmd -Challenge <id> -Name e699 -StoryMode -Learn   # one Story worker beside the rounds
+
+.EXAMPLE
+lemmata\rounds.cmd -Challenge <id> -Name even -NoCheapPass   # straight to the model each round
 #>
 param(
     [Parameter(Mandatory)][string]$Challenge,
@@ -81,6 +90,7 @@ param(
     [switch]$Resume,
     [switch]$Learn,
     [switch]$StoryMode,
+    [switch]$NoCheapPass,
     [switch]$DryRun
 )
 
@@ -203,6 +213,26 @@ function Export-Stories([string]$When) {
         $obstacle = if ($s.obstacle) { $s.obstacle } else { '(not named yet)' }
         Write-Log "story $($s.story_no) ($When): $($s.status), leaf $($s.goal_id), stage $($s.stage), obstacle: $obstacle; checked $($s.checked)/$($s.total), $open; $file"
     }
+    $result
+}
+
+# Cheap pass on the open goals before round N (cheap_pass.py). Logs one line per goal and
+# returns the summary for the run record; $null when skipped by flag or unavailable.
+function Invoke-CheapPass([int]$N) {
+    if ($NoCheapPass) { return $null }
+    if ($DryRun) { Write-Log "dry run: would run lemmata-mcp goals cheap $Challenge --round $N"; return $null }
+    $started = Get-Date
+    $result = Get-Json @('goals', 'cheap', $Challenge, '--round', "$N")
+    if (-not $result) { Write-Log 'cheap pass unavailable'; return $null }
+    if ($result.skipped) { Write-Log "cheap pass skipped: $($result.skipped)"; return $result }
+    foreach ($g in @($result.goals)) {
+        $parts = @($g.results | ForEach-Object { "$($_.stage) $($_.outcome)" })
+        Write-Log "cheap pass goal $($g.goal_id): $($parts -join '; ')"
+    }
+    if ($result.verdict) {
+        Write-Log "cheap pass submitted $($result.verdict.verdict): accepted $($result.verdict.accepted), $($result.verdict.reason)"
+    }
+    Write-Log "cheap pass done in $([Math]::Round(((Get-Date) - $started).TotalSeconds))s"
     $result
 }
 
@@ -332,7 +362,7 @@ $deadline = (Get-Date).AddHours($TimeCapHours)
 $failures = 0
 $status = $null
 $lastRound = 0
-Write-Log "run $Name on $Challenge (max $MaxRounds rounds, no-progress $NoProgressRounds, cap ${TimeCapHours}h, round target ${RoundTargetMinutes}m, round cap ${RoundCapHours}h, stall $StallCalls calls, $(if ($Fresh) { 'fresh' } else { 'fork' }) mode$(if ($Brief) { ', brief' })$(if ($StoryMode) { ', story mode' }))"
+Write-Log "run $Name on $Challenge (max $MaxRounds rounds, no-progress $NoProgressRounds, cap ${TimeCapHours}h, round target ${RoundTargetMinutes}m, round cap ${RoundCapHours}h, stall $StallCalls calls, $(if ($Fresh) { 'fresh' } else { 'fork' }) mode$(if ($Brief) { ', brief' })$(if ($StoryMode) { ', story mode' })$(if ($NoCheapPass) { ', no cheap pass' }))"
 
 while (-not $status) {
     if ($round -gt $MaxRounds) { $status = 'max-rounds'; break }
@@ -353,6 +383,8 @@ while (-not $status) {
     $reservedAttempt = $null
     $sessionMode = if ($forkFrom) { 'fork' } else { 'fresh' }
 
+    # Before the begin snapshot: what the cheap pass resolves is not this round's progress.
+    $cheap = Invoke-CheapPass $round
     $begin = if (-not $DryRun) { Get-Snapshot $round 'begin' $forkFrom }
     if ($begin -and $begin.verdict -and $begin.verdict.accepted -and $begin.verdict.verdict -in 'PROVED', 'DISPROVED') {
         Write-Log "already accepted $($begin.verdict.verdict) before round ${round}: $($begin.verdict.reason)"
@@ -401,6 +433,7 @@ while (-not $status) {
         attempt = if ($tele) { $tele.attempt } else { $null }
         session_mode = $sessionMode; brief = [bool]$Brief; prompt_bytes = $promptBytes
         story_mode = [bool]$StoryMode
+        cheap_pass = $cheap
         stories = if ($stories) { [ordered]@{ file = "$Name-stories.json"; summaries = @($stories.stories) } } else { $null }
         thread_id = $parsed.thread; fork_from = $forkFrom; exit_code = $exitCode
         killed = $killed; turn_completed = $parsed.completed; failed = $failed

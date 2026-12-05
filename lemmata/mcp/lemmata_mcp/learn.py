@@ -28,7 +28,7 @@ from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from . import board, story, verdict_server
+from . import audit, board, cheap_pass, story, verdict_server
 from .common import PACKAGE_DIR, STATE
 
 CDN = "https://cdnjs.cloudflare.com/ajax/libs/"
@@ -149,9 +149,13 @@ def _lemma(lemma_id: int | None, label: str) -> str:
         return f'<p class="cite">{label} lemma {lemma_id} (missing from the whiteboard)</p>'
     head = f"{label} lemma {lemma_id}, <code>{html.escape(row['name'])}</code>"
     source = row["lean_source"] or row["lean_statement"] or row["statement"]
+    checks = ""
+    if row["status"] == "proved":
+        record = audit.summary(board.lemma_checks(lemma_id))
+        checks = f'<p class="cite">Checks: {html.escape(record)}</p>'
     return (
         f'<details class="source"><summary>{head}</summary>'
-        f'<pre class="lean">{lean_html(source.strip())}</pre></details>'
+        f'<pre class="lean">{lean_html(source.strip())}</pre>{checks}</details>'
     )
 
 
@@ -492,13 +496,53 @@ def _verdict(problem: str) -> str:
             " ORDER BY verdict IN ('PROVED', 'DISPROVED') DESC, id DESC LIMIT 1",
             (problem,),
         ).fetchone()
+    checks = _checks(problem)
     if row is None:
-        return '<p class="verdict v-none"><b>Status.</b> No verdict submitted yet.</p>'
+        return '<p class="verdict v-none"><b>Status.</b> No verdict submitted yet.</p>' + checks
     if row["verdict"] not in VERDICT_TEXT:
-        return '<p class="verdict v-open"><b>Status.</b> Unresolved: no accepted verdict yet.</p>'
+        return (
+            '<p class="verdict v-open"><b>Status.</b> Unresolved: no accepted verdict yet.</p>'
+            + checks
+        )
     kind, label, word = VERDICT_TEXT[row["verdict"]]
     reason = re.sub(r"`([^`]+)`", r"<code>\1</code>", html.escape(row["reason"]))
-    return f'<p class="verdict {kind}"><b>{label}</b> {word}; {reason}. <span>∎</span></p>'
+    verdict = f'<p class="verdict {kind}"><b>{label}</b> {word}; {reason}. <span>∎</span></p>'
+    return verdict + checks
+
+
+def _checks(problem: str) -> str:
+    """Verdict hardening: the check record of the accepted verdict and of the latest refused
+    PROVED/DISPROVED (why the challenge stays unresolved), and what each cheap pass did."""
+    with closing(verdict_server.connect()) as db:
+        rows = db.execute(
+            "SELECT verdict, accepted, checks FROM submissions WHERE challenge_id = ?"
+            " AND verdict IN ('PROVED', 'DISPROVED') ORDER BY id DESC",
+            (problem,),
+        ).fetchall()
+    shown = [r for r in rows if r["accepted"]][:1] + [r for r in rows if not r["accepted"]][:1]
+    items = []
+    for r in shown:
+        record = json.loads(r["checks"]) if r["checks"] else None
+        state = "accepted" if r["accepted"] else "refused"
+        items.append(f"<li>{r['verdict']} {state}: {html.escape(audit.summary(record))}</li>")
+    with closing(board.connect()) as db:
+        rounds = [
+            r["round"]
+            for r in db.execute(
+                "SELECT DISTINCT round FROM cheap_pass WHERE problem = ? AND round IS NOT NULL"
+                " ORDER BY round",
+                (problem,),
+            )
+        ]
+    for round_ in rounds:
+        for line in cheap_pass.prompt_lines(problem, round_):
+            items.append(f"<li>Cheap pass before round {round_}: {html.escape(line[2:])}</li>")
+    if not items:
+        return ""
+    return (
+        '<details class="source"><summary>Checks: kernel replay, axioms, statement, cheap '
+        f'pass</summary><ul class="cite">{"".join(items)}</ul></details>'
+    )
 
 
 def render(problem: str, explanation: str | None, run_jsonl: Path | None = None) -> str:

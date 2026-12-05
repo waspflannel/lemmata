@@ -13,6 +13,10 @@ dependencies = [
   "PyYAML==6.0.3",
 ]
 
+[project.optional-dependencies]
+# The cheap pass (cheap_pass.py) uses z3 when importable; setup-wsl.sh installs this extra.
+smt = ["z3-solver==4.15.4.0"]
+
 [project.scripts]
 lemmata-mcp = "lemmata_mcp.__main__:main"
 

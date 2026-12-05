@@ -10,6 +10,8 @@ goals record-attempt <problem> --round N --log LOG --attempt-id ID [--timings FI
                                                         dead ends + stall from a round log
 goals stories <problem> [--out FILE]                    Story Mode summaries (one JSON line);
                                                         --out also writes the checkpoint file
+goals cheap <problem> [--round N]                       cheap pass on the open leaves before a
+                                                        round (one JSON line; cheap_pass.py)
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from . import board, story, telemetry, verdict_server
+from . import board, cheap_pass, story, telemetry, verdict_server
 
 DEFAULT_TEMPLATE = """\
 Round {round} on challenge {problem}. Frozen statement unchanged; same certificate rules.
@@ -37,6 +39,9 @@ Stats: {stats}
 
 Tried so far (newest first; `whiteboard.read` with `lemma_id` for details):
 {tried}
+
+Cheap pass before this round (tactic sweep, z3, small-value search; do not repeat it):
+{cheap}
 {stall}
 This round must close or refute an open goal, or split one into ≥2 cases each with a weaken \
 proof (`goal_split` with `weaken_proofs`). A single-child equivalent reduction counts as no \
@@ -120,6 +125,7 @@ def prompt(problem: str, round_: int, template: str) -> str:
         flagged="\n".join(flagged) or "(none)",
         stats=stats,
         tried="\n".join(tried_lines(problem)) or "(none)",
+        cheap="\n".join(cheap_pass.prompt_lines(problem, round_)) or "(none)",
         stall=stall_advice(problem, round_, nodes),
     )
 
@@ -473,6 +479,9 @@ def brief(problem: str, round_: int) -> str:
         tried = tried_lines(problem, 5, chars or 40)
         lines.append("Tried so far:")
         lines += tried or ["(none)"]
+        if cheap := cheap_pass.prompt_lines(problem, round_)[: 8 if chars else 3]:
+            lines.append("Cheap pass before this round (do not repeat it):")
+            lines += [_short(line, chars * 2 or 120) for line in cheap]
         if advice := stall_advice(problem, round_, nodes).strip():
             lines.append(advice)
         lines.append(
@@ -524,6 +533,9 @@ def main(argv: list[str]) -> None:
     record.add_argument("--attempt-id", required=True)
     record.add_argument("--timings", type=Path)
     record.add_argument("--stall-calls", type=int, default=telemetry.DEFAULT_STALL_CALLS)
+    cheap = commands.add_parser("cheap")
+    cheap.add_argument("problem")
+    cheap.add_argument("--round", type=int)
     tales = commands.add_parser("stories")
     tales.add_argument("problem")
     tales.add_argument("--out", type=Path, help="write <Name>-stories.json atomically")
@@ -542,6 +554,8 @@ def main(argv: list[str]) -> None:
                 args.stall_calls,
             )
             print(json.dumps(result, ensure_ascii=False))
+        elif args.command == "cheap":
+            print(json.dumps(cheap_pass.run(args.problem, args.round), ensure_ascii=False))
         elif args.command == "stories":
             verdict_server._challenge(args.problem)
             if args.out:

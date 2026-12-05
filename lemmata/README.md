@@ -133,6 +133,7 @@ an API key.
 C:\lemmata\lemmata\rounds.cmd -Challenge 5f8c55c0733a5f9e -Name giuga -Fork <thread id> -MaxRounds 5
 C:\lemmata\lemmata\rounds.cmd -Challenge <id> -Name even -DryRun   &rem write round 1 files, launch nothing
 C:\lemmata\lemmata\rounds.cmd -Challenge <id> -Name giuga -Resume  &rem continue from giuga-run.jsonl
+C:\lemmata\lemmata\rounds.cmd -Challenge <id> -Name even -NoCheapPass  &rem no cheap pass before rounds
 ```
 
 Per round N it writes `<Name>-r<N>-prompt.txt`, `-launch.cmd` (rerunnable by hand), `.log` and
@@ -147,12 +148,45 @@ Per round N it writes `<Name>-r<N>-prompt.txt`, `-launch.cmd` (rerunnable by han
 | `time-cap` | `-TimeCapHours` (12) used up; one round is killed after `-RoundCapHours` (4) |
 | `failed` | the same round exits non-zero without `turn.completed` twice |
 
+Before each round the [cheap pass](#cheap-pass) runs (skip it with `-NoCheapPass`).
 Progress, the verdict and the round prompts come from `lemmata-mcp goals snapshot` and
 `goals prompt` (the goal tree). Where that CLI is missing, progress is unknown (it never counts
 toward `no-progress`), the verdict is read from the round log's accepted `submit_verdict`
 result, and the prompt is a built-in one (or `-PromptTemplate` with `{problem}` and `{round}`).
 After every round, and at the stop, it posts `{threadId: <Name>-r<N>, status}` to the webhook in
 `-WebhookEnv`; the key is never logged.
+
+### Cheap pass
+
+Before each round, and before its `begin` snapshot, the runner runs
+`lemmata-mcp goals cheap <id> --round N` (`lemmata_mcp/cheap_pass.py`). On each open goal (at
+most `max_goals`, within `budget_s` for the whole pass) it tries, in order:
+
+1. **Tactic sweep.** Each tactic of `tactics` alone through `lean.goal_close`, with
+   `tactic_timeout_s` each (default decide, omega, norm_num, simp, positivity, linarith,
+   nlinarith, aesop).
+2. **z3**, when the venv has `z3-solver` (`setup-wsl.sh venv` installs the `smt` extra; without it
+   the stage is skipped): the statement translated from Lean. A model is a counterexample
+   (or an existential witness); `unsat` is only a validity hint.
+3. **Brute force** over small values of the translated statement, smallest first
+   (`brute_force_points`, `brute_force_s`), and for the root of a challenge with a frozen
+   predicate the triage `enumerate` ladder (recorded as `triage-enumerate` coverage).
+
+The translation covers ℕ/ℤ arithmetic (`+ - * / % ^`, `∣`, `|x|`, casts, truncated ℕ
+subtraction, Lean's `x / 0 = 0`), leading `∀`/`∃` blocks with binder predicates (`∀ n > 0,`),
+bounded inner quantifiers (`∀ d < n`, `∈ Finset.range/Icc/Ico`) and `Nat.Prime`, `Prime`,
+`Even`, `Odd`, `gcd`, `lcm`, `factorial`/`!`, `Nat.sqrt`, `Int.natAbs`, `min`, `max`. Anything
+else (ℝ, sums, user definitions) is reported as not translatable.
+
+Nothing it finds is trusted: a counterexample becomes a `goal_refute` proof
+(`have hw := h <values>` then `decide`/`norm_num`/`simp`/`omega`), a witness or a closing tactic
+a `goal_close` proof, each Lean-checked and replayed like any goal step. A resolved root is
+submitted with `use_goal_certificate`, so comparator judges it and the run stops with
+`verdict`. Results go to the whiteboard (`cheap_pass` table), the round prompt ("Cheap pass
+before this round"), the run record (`cheap_pass`) and the Learn page. A goal already passed with
+the same settings is skipped. Because it runs before `begin`, nothing it resolves counts as the
+round's progress or toward a stall. Settings: `[lemmata.cheap_pass]` in `lemmata.config.toml`
+(`enabled = false` turns it off); `-NoCheapPass` skips it for one run.
 
 ### Learn page
 
@@ -240,6 +274,10 @@ pi_base kimina options` (explicit steps always rerun). `lean` and `verify` rewri
 lakefiles with LeanHammer and LeanCert ahead of Mathlib; Mathlib's cache stays valid because
 the shared dependencies (batteries, aesop, Qq) resolve to the same revisions.
 
+Verdict hardening: `bash setup-wsl.sh venv` installs the `smt` extra (`z3-solver`, used by the
+cheap pass; without it the z3 stage is skipped). `leanchecker` ships with the pinned Lean
+toolchain, so the proof checks need no extra step.
+
 Runtime switches live in `~/.lemmata/options.env` (written once by the `options` step from
 `lemmata_mcp/options.env`, never overwritten): `KIMINA_REPLS` (default 0) and `LEANSEARCH`
 (default 0). Restart the MCP servers after editing it.
@@ -295,7 +333,7 @@ command, not an MCP tool, so workers never see its score.
 
 | Server | Tools | What it does |
 |---|---|---|
-| `verdict` | `get_challenge`, `replay_witness`, `check_equivalence`, `submit_verdict` | Frozen challenges (SQLite triggers refuse UPDATE/DELETE). PROVED = `theorem claim : Claim` judged by [comparator](https://github.com/leanprover/comparator) against the frozen `Challenge.lean`, axioms limited to propext/Classical.choice/Quot.sound. DISPROVED = comparator-checked `claim_neg : ¬ Claim`, or a witness replayed against the frozen Python predicate. UNRESOLVED needs a summary. Anything else is rejected. |
+| `verdict` | `get_challenge`, `replay_witness`, `check_equivalence`, `submit_verdict` | Frozen challenges (SQLite triggers refuse UPDATE/DELETE). PROVED = `theorem claim : Claim` judged by [comparator](https://github.com/leanprover/comparator) against the frozen `Challenge.lean`, axioms limited to propext/Classical.choice/Quot.sound. DISPROVED = comparator-checked `claim_neg : ¬ Claim`, or a witness replayed against the frozen Python predicate and then turned into a comparator-checked `claim_neg` (see [Proof checks](#proof-checks)). UNRESOLVED needs a summary. Anything else is rejected. |
 | `lean` | `check`, `portfolio`, `repair`, `register_lemma`, `step`, `batch_check`, `goal_split`, `goal_close`, `goal_refute`, `goal_certificate` | One warm leanprover-community/repl with `import Mathlib` (+ `Hammer`, `LeanCert.Tactic`) loaded once. Goals at each `sorry` and before each tactic, axioms per theorem, proof-state branching (`step`), bounded tactic portfolio (Duper, hammer, LeanCert kernel mode included), multi-attempt repair, batch checks (opt-in Kimina pool), sharing proved lemmas, and the goal tree: Lean-checked splits, closes and refutations of goals, and the certificate once the root is decided. |
 | `lean_lsp` | `lean_goal`, `lean_multi_attempt`, `lean_loogle`, ... (15 allowlisted) | lean-lsp-mcp on the work project, for files written by `check(save_as=...)`. Local Loogle only; network tools and `lean_build` are disabled; its REPL mode is off (the one warm REPL is `lean`'s). |
 | `library` | `search_decls`, `decl_info`, `formal_conjectures`, `oeis`, `pi_base`, `lmfdb` | FTS index over every Mathlib/Batteries/core declaration (full type, `import`, package revision) plus project-proved lemmas; Formal Conjectures at a pinned commit; OEIS from local data (HTTP fallback); pi-Base at a pinned commit with forward-chaining deduction; LMFDB read-only API (research profile only). |
@@ -334,6 +372,9 @@ Details that matter for trust:
 - **native_decide** is exploration only: `portfolio(explore=true)` may report it, but it is never
   spliced into verified code, `register_lemma` refuses it, and certificates containing it are
   rejected (comparator would also reject the `Lean.ofReduceBool` axiom). polyrith is not offered.
+  `[lemmata.checks] native_decide = "allow"` lifts this (and permits `Lean.ofReduceBool` and
+  `Lean.trustCompiler` in every axiom check), which puts the compiler in the trusted base.
+- **Proof checks (verdict hardening).** See [Proof checks](#proof-checks).
 - **UNSAT is never a verdict.** `sat_solve` keeps `formula.cnf`, `proof.drat` and `result.json`
   under `~/.lemmata/state/artifacts/sat/<hash>/` and reports whether drat-trim verified the proof.
 - **Symmetry reductions** (`permute`, `negate`) are used only after the whole counterexample
@@ -344,6 +385,39 @@ Details that matter for trust:
   bounded domain was searched) and `lemma_refuted` (a witness was found) apart; `error` means some
   points raised and the domain is not fully covered. `lemma_refuted` marks the lemma refuted.
 - Only `register_lemma` (after a full check) can mark a whiteboard lemma `proved`.
+
+### Proof checks
+
+A lemma is recorded as proved, and a PROVED/DISPROVED verdict accepted, only after every check
+below passes (`lemmata_mcp/audit.py`). A failure names the check; a refused verdict leaves the
+challenge UNRESOLVED.
+
+| Check | Lemmas (`register_lemma`, `register_certificate`, goal steps) | Verdicts |
+|---|---|---|
+| Text rules | `scan_certificate`: no `sorry`/`admit`/`axiom`/`unsafe`/`opaque`/`partial`; no `macro`, `syntax`, `elab`, `notation`, `infix`/`prefix`/`postfix`; no instances (`instance`, `attribute [instance]`, local or scoped); no `run_cmd`/`run_elab`/`run_meta`/`#eval`/`initialize`; no `@[implemented_by]`, `@[extern]` or elaborator attributes; no `set_option debug.*`/`bootstrap.*`/`compiler.*`/`interpreter.*`; native_decide per policy | same |
+| Frozen statement | the stored challenge still hashes to its id (statement and library pins unedited) | same |
+| Kernel replay | fresh Lake project on the read-only verification Mathlib, `lake build` under landrun + systemd-run (no network), then `leanchecker` (lean4checker, shipped in the toolchain) replays the module's `.olean` | comparator: lean4export + kernel replay |
+| Axiom audit | `Audit.lean` imports the module and runs `#print axioms` on every declaration: propext, Classical.choice, Quot.sound only (`sorryAx` and declared axioms fail) | comparator's permitted axioms |
+| Statement guard | `Audit.lean` checks `example : (pinned) := @name` for each pinned statement (goal statements, `lean_statement`), outside the submitted file | comparator: theorem type vs the frozen `Challenge.lean` |
+
+The build is not trusted on its own: a `run_cmd` that adds a declaration under
+`debug.skipKernelTC` builds a `theorem worse : False` that `#print axioms` reports as
+axiom-free; `leanchecker` rejects it (and the text rules reject the source first). Replays and
+comparator runs share one lock (`~/.lemmata/state/replay.lock`), so one Mathlib-sized check
+runs at a time. A replay adds about a minute per lemma call; `goal_split` replays its lemmas in
+one project. A failed replay keeps its project under `~/.lemmata/state/verdicts/replay/`.
+
+A witness DISPROVED now also needs Lean: after the replay, the server writes `claim_neg`
+(`have hw := h <values in frozen variable order>`, then `decide`/`norm_num`/`simp`/`omega`) and
+comparator judges it. If that template does not fit the claim, the worker submits its own
+`claim_neg`.
+
+Each check record (which checks ran, passed, how long, axioms found, pinned statement hashes) is
+stored with the lemma (`lemma_checks` table) or the submission (`submissions.checks`), returned
+by the tools, and shown on the Learn page. Settings, in `[lemmata.checks]` of
+`lemmata.config.toml` (the servers read the checkout's copy; Codex validates the keys):
+`replay_lemmas` (default true), `native_decide` (`reject`), `witness_needs_lean` (true),
+`replay_timeout_s` (1800).
 
 ### Pins and known incompatibilities
 
