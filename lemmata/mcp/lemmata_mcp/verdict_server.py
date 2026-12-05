@@ -283,12 +283,14 @@ def convert(var, raw):
             raise ValueError(f"{var['name']}: bool expected")
         value = raw
     elif kind == "list[int]":
-        if not all(isinstance(x, int) and not isinstance(x, bool) for x in raw):
+        if not isinstance(raw, list) or not all(
+                isinstance(x, int) and not isinstance(x, bool) for x in raw):
             raise ValueError(f"{var['name']}: list of integers expected")
         value = list(raw)
     elif kind == "list[list[int]]":  # operation tables and matrices (Mace4, GAP)
-        if not all(isinstance(row, list) and all(isinstance(x, int) and not isinstance(x, bool)
-                                                  for x in row) for row in raw):
+        if not isinstance(raw, list) or not all(
+                isinstance(row, list) and all(isinstance(x, int) and not isinstance(x, bool)
+                                              for x in row) for row in raw):
             raise ValueError(f"{var['name']}: list of integer lists expected")
         value = [list(row) for row in raw]
     elif kind == "graph6":
@@ -334,7 +336,12 @@ def _replay(c: dict[str, Any], witness: dict[str, Any], timeout: int = 120) -> d
     )
     if code != 0:
         return {"replayed": False, "reason": "replay failed", "stderr": err[-2000:]}
-    result = json.loads(out.strip().splitlines()[-1])
+    try:
+        result = json.loads(out.strip().splitlines()[-1])
+        if any(type(result[k]) is not bool for k in ("all_hypotheses_true", "conclusion_false")):
+            raise ValueError("expected Boolean replay results")
+    except (IndexError, KeyError, TypeError, ValueError):
+        return {"replayed": False, "reason": "invalid replay output"}
     result["replayed"] = result["all_hypotheses_true"] and result["conclusion_false"]
     if not result["replayed"]:
         result["reason"] = "witness does not violate the frozen statement"

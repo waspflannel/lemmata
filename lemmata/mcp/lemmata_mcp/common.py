@@ -304,6 +304,8 @@ def run_job(payload: dict[str, Any], timeout: float, memory_gb: int = 4) -> dict
     )
     if code is None:
         return {"error": "job killed after hard timeout", "stderr": err[-2000:]}
+    if code != 0:
+        return {"error": f"job failed (exit {code})", "stderr": err[-4000:]}
     try:
         return json.loads(out.strip().splitlines()[-1])
     except (json.JSONDecodeError, IndexError):

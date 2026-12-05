@@ -147,6 +147,12 @@ $ErrorActionPreference = 'Stop'
 if ($loginText -notmatch 'Logged in using ChatGPT') {
     throw "$codexHome is not on the ChatGPT login. Run lemmata\start.cmd first."
 }
+# Install the checkout's profiles and instructions as start.ps1 does, so a run after a pull
+# never uses a stale allowlist.
+if (-not $DryRun) {
+    $config = Join-Path $root 'lemmata\config'
+    Copy-Item (Join-Path $config '*.config.toml'), (Join-Path $config '*.md') $codexHome -Force
+}
 
 # --- WSL side: lemmata-mcp goals (goal tree CLI) ------------------------------------
 # Returns stdout lines, or $null when the command fails or does not exist yet.
